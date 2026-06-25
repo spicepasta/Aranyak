@@ -27,8 +27,15 @@ final class NoteStore {
     static let didSeedDefaultsKey = "aranyak.didSeedStarterNotes"
 
     /// True while a full re-index is running (the embedding model changed).
-    /// The UI can surface a quiet "updating your journal's memory" state.
     private(set) var isReindexing = false
+
+    /// True while the memory layer (thread clustering) is being built or rebuilt.
+    /// The UI overlays a loading screen during this phase to prevent confusing
+    /// "no threads yet" states while the initial pass is still running.
+    private(set) var isBuildingMemory = false
+
+    private static let threadingThreshold: Float = 0.55
+    private static let threadingSecondaryThreshold: Float = 0.62
 
     init(context: ModelContext, runtime: LocalModelRuntime, searchIndex: SearchIndex) {
         self.context = context
@@ -81,6 +88,7 @@ final class NoteStore {
         context.delete(note)
         save()
         await indexer.remove(id: id)
+        try? await searchIndex.removeNoteFromThreads(noteID: id)
     }
 
     // MARK: - Seeding & backfill
@@ -125,6 +133,7 @@ final class NoteStore {
 
         await enrichPending(notes: notes)
         await maybeConsolidateTags()
+        await reconcileThreads(notes: notes)
     }
 
     /// Runs extraction on notes that have never been enriched — seeded starter
@@ -140,6 +149,50 @@ final class NoteStore {
     /// Number of indexed passages, for the Settings profile stats.
     func passageCount() async -> Int {
         (try? await searchIndex.passageCount()) ?? 0
+    }
+
+    /// Number of life-threads in the derived index, for the Settings profile.
+    func threadCount() async -> Int {
+        (try? await searchIndex.threadCount()) ?? 0
+    }
+
+    // MARK: - Thread clustering
+
+    /// Assigns a note to one or two life-threads based on its embedding.
+    /// Called from enrich (after indexing) and from reconcileThreads (backfill).
+    /// No-ops if the note has no vectors yet.
+    private func threadNote(_ note: Note) async {
+        guard let vector = try? await searchIndex.noteVector(noteID: note.id) else { return }
+        let titleHint = note.tags.first ?? ""
+        try? await searchIndex.assignNote(
+            noteID: note.id,
+            vector: vector,
+            titleHint: titleHint,
+            threshold: Self.threadingThreshold,
+            secondaryThreshold: Self.threadingSecondaryThreshold
+        )
+    }
+
+    /// Fold-in: ensures all notes are threaded under the current memory scheme.
+    /// If the stored scheme version is stale (or missing), wipes threads and
+    /// re-derives the entire corpus. Otherwise only threads notes not yet seen.
+    private func reconcileThreads(notes: [Note]) async {
+        let storedVersion = (try? await searchIndex.storedMemorySchemeVersion()) ?? nil
+        isBuildingMemory = true
+        if storedVersion != SearchIndex.currentMemorySchemeVersion {
+            logger.info("memory scheme changed; re-threading \(notes.count) notes")
+            try? await searchIndex.removeAllThreads()
+            for note in notes { await threadNote(note) }
+            try? await searchIndex.setMemorySchemeVersion(SearchIndex.currentMemorySchemeVersion)
+        } else {
+            let alreadyThreaded = (try? await searchIndex.threadedNoteIDs()) ?? []
+            let pending = notes.filter { !alreadyThreaded.contains($0.id) }
+            if !pending.isEmpty {
+                logger.info("threading \(pending.count) new/unthreaded notes")
+                for note in pending { await threadNote(note) }
+            }
+        }
+        isBuildingMemory = false
     }
 
     // MARK: - Extraction (best-effort, after save)
@@ -183,6 +236,11 @@ final class NoteStore {
             try? await searchIndex.setChunkTypes(noteID: id, typesByOrder: analysis.chunkTypesByOrder)
         }
         try? await searchIndex.markEnriched(noteID: id)
+
+        // Thread the note after tags are resolved (so titleHint can use a tag).
+        if let note = try? context.fetch(FetchDescriptor<Note>()).first(where: { $0.id == id }) {
+            await threadNote(note)
+        }
     }
 
     /// Snap-threshold for resolving a proposed tag to an existing one on write.

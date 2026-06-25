@@ -19,6 +19,7 @@ struct SettingsView: View {
     @Query private var notes: [Note]
     @Query private var conversations: [Conversation]
     @State private var chunkCount = 0
+    @State private var threadCount = 0
 
     @State private var newModelName = ""
     @State private var newModelURL = ""
@@ -71,7 +72,10 @@ struct SettingsView: View {
                 }
             }
             .task {
-                chunkCount = await noteStore.passageCount()
+                async let passages = noteStore.passageCount()
+                async let threads = noteStore.threadCount()
+                chunkCount = await passages
+                threadCount = await threads
             }
         }
     }
@@ -149,6 +153,7 @@ struct SettingsView: View {
             statRow("Entries", notes.isEmpty ? "—" : "\(notes.count)")
             statRow("Conversations", conversations.isEmpty ? "—" : "\(conversations.count)")
             statRow("Indexed passages", chunkCount == 0 ? "—" : "\(chunkCount)")
+            statRow("Life threads", threadCount == 0 ? "—" : "\(threadCount)")
             statRow("Models on device", byteString(models.totalInstalledBytes))
             if let span = journalSpan {
                 statRow("Journal span", span)

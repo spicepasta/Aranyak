@@ -162,6 +162,34 @@ final class SearchIndex: Sendable {
                 );
                 """)
         }
+        migrator.registerMigration("v6-threads") { db in
+            // Life-thread tables. `thread` holds one cluster (centroid = the
+            // incremental normalized mean of member note vectors). `note_thread`
+            // links notes to their threads (many-to-many, so a note can belong
+            // to two related threads). `dirty` flags threads whose LLM summary
+            // needs updating — the summarizer pass (Phase B) reads this.
+            try db.execute(sql: """
+                CREATE TABLE thread (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    centroid BLOB NOT NULL,
+                    member_count INTEGER NOT NULL DEFAULT 0,
+                    summary TEXT,
+                    stage TEXT,
+                    dirty INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                """)
+            try db.execute(sql: """
+                CREATE TABLE note_thread (
+                    note_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    PRIMARY KEY (note_id, thread_id)
+                );
+                """)
+            try db.execute(sql: "CREATE INDEX idx_note_thread_thread ON note_thread(thread_id);")
+        }
         return migrator
     }
 
@@ -183,9 +211,15 @@ final class SearchIndex: Sendable {
         }
     }
 
-    // MARK: - Index metadata (embedding model stamp)
+    // MARK: - Index metadata (embedding model stamp + memory scheme version)
 
     private static let embeddingModelKey = "embedding_model_id"
+    private static let memorySchemeVersionKey = "memory_scheme_version"
+
+    /// The current memory scheme version. Bump this whenever the thread
+    /// clustering algorithm or schema changes in a way that requires old notes
+    /// to be re-threaded from scratch.
+    static let currentMemorySchemeVersion = 1
 
     func storedEmbeddingModelID() async throws -> String? {
         try await dbQueue.read { db in
@@ -202,6 +236,26 @@ final class SearchIndex: Sendable {
             try db.execute(
                 sql: "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
                 arguments: [Self.embeddingModelKey, id]
+            )
+        }
+    }
+
+    func storedMemorySchemeVersion() async throws -> Int? {
+        try await dbQueue.read { db in
+            guard let value = try String.fetchOne(
+                db,
+                sql: "SELECT value FROM index_meta WHERE key = ?",
+                arguments: [Self.memorySchemeVersionKey]
+            ) else { return nil }
+            return Int(value)
+        }
+    }
+
+    func setMemorySchemeVersion(_ version: Int) async throws {
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                arguments: [Self.memorySchemeVersionKey, String(version)]
             )
         }
     }
@@ -488,6 +542,176 @@ final class SearchIndex: Sendable {
     func clearTagEmbeddings() async throws {
         try await dbQueue.write { db in
             try db.execute(sql: "UPDATE tag SET embedding = NULL")
+        }
+    }
+
+    // MARK: - Thread clustering (life-threads)
+
+    struct ThreadRecord: Sendable, Identifiable {
+        let id: UUID
+        let title: String
+        let centroid: [Float]
+        let memberCount: Int
+        let summary: String?
+        let stage: String?
+        let dirty: Bool
+        let updatedAt: Date
+    }
+
+    /// Returns the average L2-normalized embedding of all chunks for a note,
+    /// or nil if the note has no chunks yet.
+    func noteVector(noteID: UUID) async throws -> [Float]? {
+        let key = noteID.uuidString
+        let embeddings = try await dbQueue.read { db -> [[Float]] in
+            let rows = try Row.fetchAll(db, sql: "SELECT embedding FROM chunk WHERE note_id = ?", arguments: [key])
+            return rows.map { Self.decode($0["embedding"] as Data) }
+        }
+        guard !embeddings.isEmpty else { return nil }
+        guard embeddings.count > 1 else { return embeddings[0] }
+
+        let dim = embeddings[0].count
+        var mean = [Float](repeating: 0, count: dim)
+        for vec in embeddings {
+            guard vec.count == dim else { continue }
+            for i in 0..<dim { mean[i] += vec[i] }
+        }
+        let n = Float(embeddings.count)
+        for i in 0..<dim { mean[i] /= n }
+        return VectorMath.normalized(mean)
+    }
+
+    /// Assigns a note to one or two life-threads via incremental cosine clustering.
+    /// All reads + writes happen in a single serialized write transaction.
+    /// Returns the number of threads the note was linked to.
+    @discardableResult
+    func assignNote(
+        noteID: UUID,
+        vector: [Float],
+        titleHint: String,
+        threshold: Float,
+        secondaryThreshold: Float
+    ) async throws -> Int {
+        let key = noteID.uuidString
+        let now = Date().timeIntervalSince1970
+
+        return try await dbQueue.write { db -> Int in
+            // Clear prior memberships so a re-thread on edit is clean.
+            try db.execute(sql: "DELETE FROM note_thread WHERE note_id = ?", arguments: [key])
+
+            // Load all existing threads to find the closest centroid.
+            struct Candidate { let id: String; let centroid: [Float]; let count: Int }
+            let candidates = try Row.fetchAll(db, sql: "SELECT id, centroid, member_count FROM thread").compactMap { row -> Candidate? in
+                let data: Data = row["centroid"]
+                let centroid = Self.decode(data)
+                guard centroid.count == vector.count else { return nil }
+                return Candidate(id: row["id"], centroid: centroid, count: row["member_count"])
+            }
+
+            // Sort by cosine score descending (dot == cosine for L2-normalized).
+            let scored = candidates
+                .map { (candidate: $0, score: VectorMath.dot(vector, $0.centroid)) }
+                .sorted { $0.score > $1.score }
+
+            var linked: [String] = []
+
+            // Primary: link to closest thread at or above threshold.
+            if let best = scored.first, best.score >= threshold {
+                let tid = best.candidate.id
+                let newCount = best.candidate.count + 1
+                let newCentroid = Self.encode(
+                    VectorMath.normalized(
+                        zip(best.candidate.centroid, vector).map { ($0.0 * Float(best.candidate.count) + $0.1) / Float(newCount) }
+                    )
+                )
+                try db.execute(
+                    sql: "UPDATE thread SET centroid = ?, member_count = ?, dirty = 1, updated_at = ? WHERE id = ?",
+                    arguments: [newCentroid, newCount, now, tid]
+                )
+                try db.execute(
+                    sql: "INSERT OR IGNORE INTO note_thread (note_id, thread_id) VALUES (?, ?)",
+                    arguments: [key, tid]
+                )
+                linked.append(tid)
+
+                // Secondary: also link a second thread if its score clears the higher bar.
+                if let second = scored.dropFirst().first, second.score >= secondaryThreshold, second.candidate.id != tid {
+                    let sid = second.candidate.id
+                    let sCount = second.candidate.count + 1
+                    let sCentroid = Self.encode(
+                        VectorMath.normalized(
+                            zip(second.candidate.centroid, vector).map { ($0.0 * Float(second.candidate.count) + $0.1) / Float(sCount) }
+                        )
+                    )
+                    try db.execute(
+                        sql: "UPDATE thread SET centroid = ?, member_count = ?, dirty = 1, updated_at = ? WHERE id = ?",
+                        arguments: [sCentroid, sCount, now, sid]
+                    )
+                    try db.execute(
+                        sql: "INSERT OR IGNORE INTO note_thread (note_id, thread_id) VALUES (?, ?)",
+                        arguments: [key, sid]
+                    )
+                    linked.append(sid)
+                }
+            } else {
+                // No close enough thread — start a new one.
+                let tid = UUID().uuidString
+                try db.execute(
+                    sql: "INSERT INTO thread (id, title, centroid, member_count, dirty, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)",
+                    arguments: [tid, titleHint, Self.encode(vector), now, now]
+                )
+                try db.execute(
+                    sql: "INSERT OR IGNORE INTO note_thread (note_id, thread_id) VALUES (?, ?)",
+                    arguments: [key, tid]
+                )
+                linked.append(tid)
+            }
+
+            return linked.count
+        }
+    }
+
+    /// Removes a deleted note from all its threads, decrements member counts,
+    /// and prunes now-empty threads.
+    func removeNoteFromThreads(noteID: UUID) async throws {
+        let key = noteID.uuidString
+        try await dbQueue.write { db in
+            let threadIDs = try String.fetchAll(
+                db,
+                sql: "SELECT thread_id FROM note_thread WHERE note_id = ?",
+                arguments: [key]
+            )
+            try db.execute(sql: "DELETE FROM note_thread WHERE note_id = ?", arguments: [key])
+            for tid in threadIDs {
+                try db.execute(
+                    sql: "UPDATE thread SET member_count = member_count - 1 WHERE id = ?",
+                    arguments: [tid]
+                )
+            }
+            try db.execute(sql: "DELETE FROM thread WHERE member_count <= 0")
+        }
+    }
+
+    /// Note IDs that already belong to at least one thread (used by reconcileIndex
+    /// to skip notes that are already threaded).
+    func threadedNoteIDs() async throws -> Set<UUID> {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT DISTINCT note_id FROM note_thread")
+            return Set(rows.compactMap { UUID(uuidString: $0["note_id"]) })
+        }
+    }
+
+    func threadCount() async throws -> Int {
+        try await dbQueue.read { db in
+            try Int.fetchOne(db, sql: "SELECT count(*) FROM thread") ?? 0
+        }
+    }
+
+    /// Wipes all thread data — called when the memory scheme version changes
+    /// so notes are re-clustered from scratch with the new algorithm.
+    func removeAllThreads() async throws {
+        try await dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM note_thread")
+            try db.execute(sql: "DELETE FROM thread")
         }
     }
 

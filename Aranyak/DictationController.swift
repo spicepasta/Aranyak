@@ -34,7 +34,10 @@ final class DictationController {
     private var timerTask: Task<Void, Never>?
     private var hasSavedAudio = false
 
-    init(engine: SpeechEngine? = nil, cleanup: Bool = true) {
+    // FM cleanup is de-linked by default: raw WhisperKit output goes straight to
+    // the note so the transcription engine can be evaluated on its own. Pass
+    // `cleanup: true` (or flip this default) to re-link the FoundationModels pass.
+    init(engine: SpeechEngine? = nil, cleanup: Bool = false) {
         self.engine = engine ?? Self.makeDefaultEngine()
         self.cleanup = cleanup
     }

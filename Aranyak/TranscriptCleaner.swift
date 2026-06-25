@@ -47,10 +47,13 @@ enum TranscriptCleaner {
             let options = GenerationOptions(temperature: 0.2, maximumResponseTokens: 1500)
             let response = try await session.respond(to: prompt, options: options)
             let cleaned = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Cleanup only ever shrinks text (removes fillers). If the output grew
-            // noticeably, the model likely answered/expanded instead of cleaning —
-            // distrust it and keep the faithful raw transcript.
-            guard !cleaned.isEmpty, cleaned.count <= Int(Double(trimmed.count) * 1.5) + 40 else {
+            // Cleanup should only lightly shrink the text (removing fillers). If the
+            // output grew much (the model answered/expanded) OR shrank a lot (it
+            // summarized/truncated — e.g. returned only the last sentence), distrust
+            // it and keep the faithful raw transcript.
+            let lowerBound = Int(Double(trimmed.count) * 0.5)
+            let upperBound = Int(Double(trimmed.count) * 1.5) + 40
+            guard !cleaned.isEmpty, cleaned.count >= lowerBound, cleaned.count <= upperBound else {
                 return trimmed
             }
             return cleaned
