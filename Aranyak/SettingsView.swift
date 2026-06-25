@@ -20,6 +20,9 @@ struct SettingsView: View {
     @Query private var conversations: [Conversation]
     @State private var chunkCount = 0
     @State private var threadCount = 0
+    @State private var userProfile: String?
+    @State private var threadDigests: [(title: String, summary: String, stage: String)] = []
+    @State private var isRebuildingMemory = false
 
     @State private var newModelName = ""
     @State private var newModelURL = ""
@@ -37,6 +40,7 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 profileSection
+                memorySection
 
                 Section {
                     foundationRow
@@ -74,8 +78,12 @@ struct SettingsView: View {
             .task {
                 async let passages = noteStore.passageCount()
                 async let threads = noteStore.threadCount()
+                async let profile = noteStore.userProfile()
+                async let digests = noteStore.activeThreadDigests()
                 chunkCount = await passages
                 threadCount = await threads
+                userProfile = await profile
+                threadDigests = await digests
             }
         }
     }
@@ -158,6 +166,58 @@ struct SettingsView: View {
             if let span = journalSpan {
                 statRow("Journal span", span)
             }
+        }
+    }
+
+    private var memorySection: some View {
+        Section {
+            Button {
+                Task {
+                    isRebuildingMemory = true
+                    await noteStore.rebuildMemoryNow()
+                    userProfile = await noteStore.userProfile()
+                    threadDigests = await noteStore.activeThreadDigests()
+                    isRebuildingMemory = false
+                }
+            } label: {
+                HStack {
+                    Text("Rebuild memory now")
+                    Spacer()
+                    if isRebuildingMemory { ProgressView() }
+                }
+            }
+            .disabled(isRebuildingMemory || noteStore.isBuildingMemory)
+
+            if let profile = userProfile, !profile.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("What Aranyak knows about you")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(profile)
+                        .font(.caption).foregroundStyle(.primary)
+                }
+                .padding(.vertical, 4)
+            } else {
+                Text("Profile not built yet — tap Rebuild memory now.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            if !threadDigests.isEmpty {
+                ForEach(Array(threadDigests.enumerated()), id: \.offset) { _, digest in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(digest.title).font(.caption).fontWeight(.semibold)
+                            Spacer()
+                            Text(digest.stage).font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Text(digest.summary).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } header: {
+            Text("Memory")
+        } footer: {
+            Text("Aranyak distils your journal into life-threads and a profile to give more connected answers. Rebuild refreshes this from your current notes.")
         }
     }
 
