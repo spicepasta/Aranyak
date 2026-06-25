@@ -42,13 +42,14 @@ final class NoteStore {
     /// Creates a note from composer text. Returns nil (and does nothing) for
     /// empty input. The title is optional; the UI derives one when absent.
     @discardableResult
-    func create(title: String = "", body: String) async -> Note? {
+    func create(title: String = "", body: String, tags: [String] = []) async -> Note? {
         let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBody.isEmpty else { return nil }
 
         let note = Note(
             title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-            body: trimmedBody
+            body: trimmedBody,
+            tags: Self.normalizeTags(tags)
         )
         context.insert(note)
         save()
@@ -57,13 +58,22 @@ final class NoteStore {
         return note
     }
 
-    func update(_ note: Note, title: String, body: String) async {
+    func update(_ note: Note, title: String, body: String, tags: [String]? = nil) async {
         note.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         note.body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let tags { note.tags = Self.normalizeTags(tags) }
         note.updatedAt = .now
         save()
         await indexer.index(id: note.id, title: note.title, body: note.body)
         enrichInBackground(note)
+    }
+
+    /// Trims, lowercases, de-dupes manual tags.
+    private static func normalizeTags(_ tags: [String]) -> [String] {
+        var seen = Set<String>()
+        return tags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     func delete(_ note: Note) async {
@@ -151,14 +161,20 @@ final class NoteStore {
 
         guard let analysis = await extractor.analyze(title: title, body: body, chunks: chunkTexts) else { return }
 
-        // Resolve proposed tags through the controlled vocabulary (exact → snap
-        // by embedding → create), so synonyms collapse instead of sprawling.
-        let resolvedTags = await resolveTags(analysis.tags)
+        // Only set tags when the note has none — never clobber the user's manual
+        // tags (or earlier ones) on a content edit. Resolve proposed tags through
+        // the controlled vocabulary so synonyms collapse.
+        let resolvedTags = note.tags.isEmpty ? await resolveTags(analysis.tags) : nil
 
         // SwiftData writes — only if the note wasn't deleted meanwhile.
         if note.modelContext != nil {
             note.mood = analysis.mood
-            note.tags = resolvedTags
+            if let resolvedTags { note.tags = resolvedTags }
+            // Auto-title an untitled note with the FM-suggested title.
+            if note.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let suggested = analysis.title, !suggested.isEmpty {
+                note.title = suggested
+            }
             save()
         }
 

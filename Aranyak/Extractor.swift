@@ -22,6 +22,7 @@ import os
 
 /// The plain, Sendable result the pipeline persists.
 struct ExtractedAnalysis: Sendable {
+    var title: String?
     var mood: String?
     var tags: [String]
     var mentions: [SearchIndex.EntityMention]
@@ -58,6 +59,8 @@ struct GChunkLabel {
 
 @Generable
 struct GNoteAnalysis {
+    @Guide(description: "A short 2–4 word title summarizing the entry (e.g. 'Trek packing list', 'Morning reflection'). Empty string if unclear.")
+    var title: String
     @Guide(description: "One lowercase word for the dominant mood if clearly expressed (e.g. anxious, calm, hopeful). Empty string if none.")
     var mood: String
     @Guide(description: "Up to 5 short lowercase topical tags.", .maximumCount(5))
@@ -125,7 +128,9 @@ final class Extractor {
         }
 
         let mood = analysis.mood.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = analysis.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return ExtractedAnalysis(
+            title: title.isEmpty ? nil : String(title.prefix(60)),
             mood: mood.isEmpty ? nil : mood,
             tags: analysis.tags,
             mentions: mentions,
@@ -179,6 +184,6 @@ final class Extractor {
             return true
         }
 
-        return ExtractedAnalysis(mood: nil, tags: [], mentions: mentions, chunkTypesByOrder: [:])
+        return ExtractedAnalysis(title: nil, mood: nil, tags: [], mentions: mentions, chunkTypesByOrder: [:])
     }
 }

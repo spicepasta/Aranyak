@@ -102,4 +102,33 @@ refine as we go; the roadmap tracks the path.
 
 - No accounts, no server, no cloud inference.
 - No social/sharing features.
-- Not a general-purpose chatbot — ASK only answers from the user's own notes.
+- Not a general-purpose chatbot — ASK answers from the user's own notes (and
+  general world knowledge for non-personal questions), never inventing personal facts.
+
+## Development notes (for contributors / agents)
+
+- **Build (CLI):** `xcode-select` points at Command Line Tools, so override:
+  `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` then
+  `xcodebuild -project Aranyak.xcodeproj -scheme Aranyak -destination "platform=iOS Simulator,name=iPhone 17" -configuration Debug build`.
+  Only iPhone 17-series simulators are installed (deployment target iOS 26.5).
+  The `.xcodeproj` uses a file-system-synchronized group — new `.swift` files
+  under `Aranyak/Aranyak/` are auto-included (no pbxproj edits).
+- **Swift packages:** GRDB (FTS5 + vector store), `mlx-swift-examples`
+  (`MLXLLM`, `MLXLMCommon`, `MLXEmbedders`). WhisperKit is **optional** — add
+  `github.com/argmaxinc/WhisperKit` and link `WhisperKit` to enable better voice;
+  the engine is behind `#if canImport(WhisperKit)` with an Apple fallback.
+- **MLX is device-only at runtime** — it aborts on the simulator (no GPU), so the
+  MLX LLM + bge embeddings are guarded with `#if targetEnvironment(simulator)`
+  and fall back; **Foundation Models** also only runs on device. So generation /
+  bge / FM features can only be *runtime*-verified on a real iPhone; the sim is
+  build + launch + Apple-fallback only.
+- **Metal Toolchain:** linking MLX makes CLI builds need it
+  (`xcodebuild -downloadComponent MetalToolchain`), else `cannot execute tool 'metal'`.
+- **Models download at runtime** from Hugging Face by repo id (not bundled);
+  switching the embedding model auto-triggers a full re-index (stamped in the index).
+- **Pre-1.0 store:** an incompatible SwiftData schema **self-heals by wiping +
+  re-seeding** the local store (no `SchemaMigrationPlan` yet) — fine while data
+  is disposable; replace before real users.
+- **Entitlements:** increased-memory / extended-virtual-addressing need a *paid*
+  Apple Developer account (personal teams can't get them) for 3GB+ models.
+- See `ROADMAP.md` (vision + north star) and `TODO.md` (prioritized next steps).

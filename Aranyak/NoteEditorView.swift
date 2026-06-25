@@ -21,6 +21,7 @@ struct NoteEditorView: View {
 
     @State private var title: String
     @State private var bodyText: String
+    @State private var editedTags: [String]
     @State private var showDeleteConfirm = false
     @FocusState private var bodyFocused: Bool
 
@@ -31,6 +32,7 @@ struct NoteEditorView: View {
         self.autoStartDictation = autoStartDictation
         _title = State(initialValue: note?.title ?? "")
         _bodyText = State(initialValue: note?.body ?? "")
+        _editedTags = State(initialValue: note?.tags ?? [])
     }
 
     private var canSave: Bool {
@@ -53,6 +55,9 @@ struct NoteEditorView: View {
                         .lineSpacing(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .focused($bodyFocused)
+
+                    Divider()
+                    TagEditor(tags: $editedTags)
                 }
                 .padding(20)
             }
@@ -134,14 +139,75 @@ struct NoteEditorView: View {
     private func save() {
         let titleToSave = title
         let bodyToSave = bodyText
+        let tagsToSave = editedTags
         Task {
             if let note {
-                await store.update(note, title: titleToSave, body: bodyToSave)
+                await store.update(note, title: titleToSave, body: bodyToSave, tags: tagsToSave)
             } else {
-                await store.create(title: titleToSave, body: bodyToSave)
+                await store.create(title: titleToSave, body: bodyToSave, tags: tagsToSave)
             }
             dismiss()
         }
+    }
+}
+
+// MARK: - Tag editor
+
+private struct TagEditor: View {
+    @Binding var tags: [String]
+    @State private var newTag = ""
+
+    private var trimmedNew: String {
+        newTag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("TAGS")
+                .font(.caption2).fontWeight(.semibold).tracking(1)
+                .foregroundStyle(.secondary)
+
+            if !tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tags, id: \.self) { tag in
+                            HStack(spacing: 4) {
+                                Text(tag).font(.caption)
+                                Button {
+                                    tags.removeAll { $0 == tag }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill").font(.caption2)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                            .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("Add a tag", text: $newTag)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.subheadline)
+                    .onSubmit(addTag)
+                Button("Add", action: addTag)
+                    .font(.caption.weight(.semibold))
+                    .disabled(trimmedNew.isEmpty)
+            }
+        }
+    }
+
+    private func addTag() {
+        let tag = trimmedNew
+        guard !tag.isEmpty, !tags.contains(tag) else { newTag = ""; return }
+        tags.append(tag)
+        newTag = ""
     }
 }
 
