@@ -33,6 +33,13 @@ struct RetrievedPassage: Identifiable {
     var id: UUID { note.id }
 }
 
+/// Profile + thread digests fetched from the memory index for a given query.
+/// Passed through to GroundedPrompt as uncited background context.
+struct MemoryContext: Sendable {
+    let profile: String?
+    let threads: [GroundedPrompt.ThreadLine]
+}
+
 @MainActor
 final class Retriever {
     private let context: ModelContext
@@ -44,6 +51,30 @@ final class Retriever {
         self.context = context
         self.runtime = runtime
         self.searchIndex = searchIndex
+    }
+
+    /// Fetches the memory context for a reply: the user profile + relevant threads.
+    /// Broad queries get the top threads by member count; focused queries get the
+    /// threads the retrieved notes belong to (falling back to top threads if none).
+    func memoryContext(forNotes noteIDs: [UUID], broad: Bool) async -> MemoryContext {
+        let profile = (try? await searchIndex.storedUserProfile()) ?? nil
+
+        let threadRecords: [SearchIndex.ThreadRecord]
+        if broad {
+            threadRecords = (try? await searchIndex.threadsWithSummaries(limit: GroundedPrompt.maxThreadLines)) ?? []
+        } else {
+            let focused = (try? await searchIndex.threadsForNotes(noteIDs: noteIDs)) ?? []
+            threadRecords = focused.isEmpty
+                ? ((try? await searchIndex.threadsWithSummaries(limit: 3)) ?? [])
+                : focused
+        }
+
+        let threads = threadRecords.compactMap { t -> GroundedPrompt.ThreadLine? in
+            guard let summary = t.summary, !summary.isEmpty else { return nil }
+            return GroundedPrompt.ThreadLine(title: t.title, summary: summary, stage: t.stage ?? "")
+        }
+
+        return MemoryContext(profile: profile, threads: threads)
     }
 
     /// Convenience for the ASK harness / eval: titles of the most relevant notes.

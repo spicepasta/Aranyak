@@ -21,6 +21,9 @@ enum GroundedPrompt {
     static let maxHistoryTurns = 6
     static let historyCharacterLimit = 220
     static let summaryCharacterLimit = 600
+    static let profileCharacterLimit = 700
+    static let threadSummaryCharacterLimit = 200
+    static let maxThreadLines = 6
 
     /// One prior turn of the conversation, as a plain value (no SwiftData).
     struct Turn: Sendable {
@@ -28,12 +31,29 @@ enum GroundedPrompt {
         let text: String
     }
 
+    /// One life-thread line for the memory block in the prompt.
+    struct ThreadLine: Sendable {
+        let title: String
+        let summary: String
+        let stage: String
+    }
+
     /// - Parameter synthesize: when true (broad/overview questions), the model
     ///   is told to weave together MANY notes for wide coverage rather than
     ///   answering from one.
     /// - Parameter summary: rolling conversation summary. When present, only
     ///   the last 1-2 raw turns are included to keep the prompt tight.
-    static func build(question: String, passages: [RetrievedPassage], history: [Turn] = [], synthesize: Bool = false, summary: String? = nil) -> String {
+    /// - Parameter profile: distilled user profile from the memory index.
+    /// - Parameter threads: relevant life-thread summaries for context.
+    static func build(
+        question: String,
+        passages: [RetrievedPassage],
+        history: [Turn] = [],
+        synthesize: Bool = false,
+        summary: String? = nil,
+        profile: String? = nil,
+        threads: [ThreadLine] = []
+    ) -> String {
         var lines: [String] = [persona, ""]
         lines.append("Today is \(Self.dateString(Date())).")
         lines.append("")
@@ -50,6 +70,7 @@ enum GroundedPrompt {
         lines.append("Answer the new question directly; don't repeat what you already said earlier in the conversation.")
         lines.append("")
 
+        appendMemory(profile: profile, threads: threads, to: &lines)
         appendHistory(history, summary: summary, to: &lines)
         lines.append("Notes:")
         for (index, passage) in passages.enumerated() {
@@ -62,7 +83,13 @@ enum GroundedPrompt {
 
     /// Prompt for when no note is relevant. The model may answer general,
     /// non-personal questions, but must NOT fabricate personal history.
-    static func buildGeneral(question: String, history: [Turn] = [], summary: String? = nil) -> String {
+    static func buildGeneral(
+        question: String,
+        history: [Turn] = [],
+        summary: String? = nil,
+        profile: String? = nil,
+        threads: [ThreadLine] = []
+    ) -> String {
         var lines: [String] = [
             persona,
             "",
@@ -71,6 +98,7 @@ enum GroundedPrompt {
             "The user's journal doesn't have notes relevant to this. Don't invent personal facts about them. If it's a general question, answer it naturally and briefly; otherwise let them know — warmly — that you don't have anything in their journal about it yet, and stay engaged.",
             ""
         ]
+        appendMemory(profile: profile, threads: threads, to: &lines)
         appendHistory(history, summary: summary, to: &lines)
         lines.append("Question: \(question)")
         return lines.joined(separator: "\n")
@@ -95,6 +123,33 @@ enum GroundedPrompt {
 
     Be warm, natural, and concise — a trusted friend, never clinical. Reply with just your message — no preamble, labels, or restating the question.
     """
+
+    /// Emits the memory block (profile + thread summaries) before notes.
+    /// These are uncited background context — the model is told to use them
+    /// for understanding, not as citation sources.
+    private static func appendMemory(profile: String?, threads: [ThreadLine], to lines: inout [String]) {
+        let hasProfile = profile.map { !$0.isEmpty } ?? false
+        let hasThreads = !threads.isEmpty
+
+        guard hasProfile || hasThreads else { return }
+
+        lines.append("Use the profile and threads below as background to understand the user and connect related parts of their life; cite only the numbered notes.")
+
+        if hasProfile, let profile {
+            lines.append("What you know about the user (from their journal):")
+            lines.append(String(profile.prefix(profileCharacterLimit)))
+            lines.append("")
+        }
+
+        if hasThreads {
+            lines.append("Ongoing threads in their life:")
+            for thread in threads.prefix(maxThreadLines) {
+                let summary = String(thread.summary.prefix(threadSummaryCharacterLimit))
+                lines.append("- \(thread.title) (\(thread.stage)): \(summary)")
+            }
+            lines.append("")
+        }
+    }
 
     /// Emits conversation context. When a rolling `summary` is provided, it is
     /// emitted first and only the last 2 raw turns are appended (keeps the

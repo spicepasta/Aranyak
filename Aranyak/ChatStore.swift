@@ -109,12 +109,16 @@ final class ChatStore {
         replyTask = Task { [weak self] in
             guard let self else { return }
             let passages = await self.retriever.retrieve(query, scope: scope)
+            let noteIDs = passages.map { $0.note.id }
+            let memory = await self.retriever.memoryContext(forNotes: noteIDs, broad: scope == .broad)
             let reply = await self.composeReply(
                 query: query,
                 passages: passages,
                 history: history,
                 synthesize: scope == .broad,
-                summary: existingSummary
+                summary: existingSummary,
+                profile: memory.profile,
+                threads: memory.threads
             )
             guard !Task.isCancelled else { return }
 
@@ -143,7 +147,9 @@ final class ChatStore {
         passages: [RetrievedPassage],
         history: [GroundedPrompt.Turn],
         synthesize: Bool,
-        summary: String? = nil
+        summary: String? = nil,
+        profile: String? = nil,
+        threads: [GroundedPrompt.ThreadLine] = []
     ) async -> (text: String, citedNoteIDs: [UUID], engineLabel: String) {
         guard await runtime.generationIsAvailable() else {
             return (Self.fallbackText(for: passages), [], "Notes only")
@@ -152,8 +158,8 @@ final class ChatStore {
         // No relevant notes: answer general knowledge only (no personal facts).
         // Otherwise ground the answer in the retrieved passages and cite them.
         let prompt = passages.isEmpty
-            ? GroundedPrompt.buildGeneral(question: query, history: history, summary: summary)
-            : GroundedPrompt.build(question: query, passages: passages, history: history, synthesize: synthesize, summary: summary)
+            ? GroundedPrompt.buildGeneral(question: query, history: history, summary: summary, profile: profile, threads: threads)
+            : GroundedPrompt.build(question: query, passages: passages, history: history, synthesize: synthesize, summary: summary, profile: profile, threads: threads)
         do {
             let answer = try await runtime.generate(prompt: prompt)
             let label = await runtime.currentEngineLabel()
