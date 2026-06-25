@@ -715,6 +715,189 @@ final class SearchIndex: Sendable {
         }
     }
 
+    // MARK: - Thread digests (Phase B)
+
+    /// Threads that need FM summarization: dirty, with enough members to judge intent.
+    func dirtyThreads(minMembers: Int, limit: Int) async throws -> [ThreadRecord] {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, title, centroid, member_count, summary, stage, dirty, updated_at
+                FROM thread
+                WHERE dirty = 1 AND member_count >= ?
+                ORDER BY member_count DESC, updated_at DESC
+                LIMIT ?
+                """, arguments: [minMembers, limit])
+            return rows.compactMap { Self.decodeThread($0) }
+        }
+    }
+
+    /// Note IDs that are members of a given thread, capped to avoid huge FM prompts.
+    func notesForThread(threadID: UUID, limit: Int) async throws -> [UUID] {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT note_id FROM note_thread WHERE thread_id = ? LIMIT ?",
+                arguments: [threadID.uuidString, limit]
+            )
+            return rows.compactMap { UUID(uuidString: $0["note_id"]) }
+        }
+    }
+
+    /// Writes the FM-generated digest back and clears dirty. Only updates the title
+    /// when the model returned a non-empty one (keeps the tag-hint title otherwise).
+    func setThreadDigest(threadID: UUID, title: String, summary: String, stage: String) async throws {
+        let now = Date().timeIntervalSince1970
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        try await dbQueue.write { db in
+            if trimmedTitle.isEmpty {
+                try db.execute(
+                    sql: "UPDATE thread SET summary = ?, stage = ?, dirty = 0, updated_at = ? WHERE id = ?",
+                    arguments: [summary, stage, now, threadID.uuidString]
+                )
+            } else {
+                try db.execute(
+                    sql: "UPDATE thread SET title = ?, summary = ?, stage = ?, dirty = 0, updated_at = ? WHERE id = ?",
+                    arguments: [trimmedTitle, summary, stage, now, threadID.uuidString]
+                )
+            }
+        }
+    }
+
+    /// Threads that already have a summary — used to build the user profile and
+    /// to populate the prompt memory block.
+    func threadsWithSummaries(limit: Int) async throws -> [ThreadRecord] {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, title, centroid, member_count, summary, stage, dirty, updated_at
+                FROM thread
+                WHERE summary IS NOT NULL AND summary <> ''
+                ORDER BY member_count DESC, updated_at DESC
+                LIMIT ?
+                """, arguments: [limit])
+            return rows.compactMap { Self.decodeThread($0) }
+        }
+    }
+
+    /// Threads that the given notes belong to and that already have summaries.
+    /// Used for focused-scope prompt wiring (threads of the retrieved notes).
+    func threadsForNotes(noteIDs: [UUID]) async throws -> [ThreadRecord] {
+        guard !noteIDs.isEmpty else { return [] }
+        let keys = noteIDs.map { $0.uuidString }
+        let placeholders = keys.map { _ in "?" }.joined(separator: ", ")
+        return try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT DISTINCT t.id, t.title, t.centroid, t.member_count,
+                       t.summary, t.stage, t.dirty, t.updated_at
+                FROM thread t
+                JOIN note_thread nt ON nt.thread_id = t.id
+                WHERE nt.note_id IN (\(placeholders))
+                  AND t.summary IS NOT NULL AND t.summary <> ''
+                ORDER BY t.member_count DESC, t.updated_at DESC
+                """, arguments: StatementArguments(keys))
+            return rows.compactMap { Self.decodeThread($0) }
+        }
+    }
+
+    /// Thread IDs for a single note — used by the post-save fire-and-forget
+    /// summarizer to know which threads to re-summarize after a note is enriched.
+    func threadIDs(forNote noteID: UUID) async throws -> [UUID] {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT thread_id FROM note_thread WHERE note_id = ?",
+                arguments: [noteID.uuidString]
+            )
+            return rows.compactMap { UUID(uuidString: $0["thread_id"]) }
+        }
+    }
+
+    // MARK: - User profile (Phase B)
+
+    private static let userProfileKey = "user_profile"
+    private static let userProfileBuiltAtKey = "user_profile_built_at"
+
+    func storedUserProfile() async throws -> String? {
+        try await dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT value FROM index_meta WHERE key = ?",
+                arguments: [Self.userProfileKey]
+            )
+        }
+    }
+
+    /// Writes the profile text and records the build timestamp atomically.
+    func setUserProfile(_ text: String) async throws {
+        let now = String(Date().timeIntervalSince1970)
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                arguments: [Self.userProfileKey, text]
+            )
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                arguments: [Self.userProfileBuiltAtKey, now]
+            )
+        }
+    }
+
+    func userProfileBuiltAt() async throws -> Date? {
+        let raw = try await dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT value FROM index_meta WHERE key = ?",
+                arguments: [Self.userProfileBuiltAtKey]
+            )
+        }
+        guard let raw, let epoch = TimeInterval(raw) else { return nil }
+        return Date(timeIntervalSince1970: epoch)
+    }
+
+    func clearUserProfile() async throws {
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "DELETE FROM index_meta WHERE key IN (?, ?)",
+                arguments: [Self.userProfileKey, Self.userProfileBuiltAtKey]
+            )
+        }
+    }
+
+    /// Most-mentioned entities of the given types — used to seed the profile
+    /// with key people and places from the corpus.
+    func topEntities(types: [String], limit: Int) async throws -> [(name: String, type: String, count: Int)] {
+        guard !types.isEmpty else { return [] }
+        let placeholders = types.map { _ in "?" }.joined(separator: ", ")
+        return try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT e.name, e.type, COUNT(*) AS mention_count
+                FROM note_entity ne
+                JOIN entity e ON e.id = ne.entity_id
+                WHERE e.type IN (\(placeholders))
+                GROUP BY e.id
+                ORDER BY mention_count DESC
+                LIMIT ?
+                """, arguments: StatementArguments(types + [limit]))
+            return rows.map { (name: $0["name"], type: $0["type"], count: $0["mention_count"]) }
+        }
+    }
+
+    // MARK: - Private thread decoder
+
+    private static func decodeThread(_ row: Row) -> ThreadRecord? {
+        guard let id = UUID(uuidString: row["id"]) else { return nil }
+        let data: Data = row["centroid"]
+        return ThreadRecord(
+            id: id,
+            title: row["title"],
+            centroid: decode(data),
+            memberCount: row["member_count"],
+            summary: row["summary"],
+            stage: row["stage"],
+            dirty: (row["dirty"] as Int) != 0,
+            updatedAt: Date(timeIntervalSince1970: row["updated_at"])
+        )
+    }
+
     // MARK: - Encoding
 
     private static func encode(_ vector: [Float]) -> Data {
