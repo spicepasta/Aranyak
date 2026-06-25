@@ -10,6 +10,7 @@
 		AC76B32F2FEC18140085361D /* MLXLLM in Frameworks */ = {isa = PBXBuildFile; productRef = AC76B32E2FEC18140085361D /* MLXLLM */; };
 		AC76B3312FEC18140085361D /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = AC76B3302FEC18140085361D /* MLXLMCommon */; };
 		AC76B3402FEC18140085361D /* MLXEmbedders in Frameworks */ = {isa = PBXBuildFile; productRef = AC76B3422FEC18140085361D /* MLXEmbedders */; };
+		ACAB003E2FED9D3F00AF9B49 /* WhisperKit in Frameworks */ = {isa = PBXBuildFile; productRef = ACAB003D2FED9D3F00AF9B49 /* WhisperKit */; };
 		ACBC618E2FEA6A2600CD9849 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = ACBC618D2FEA6A2600CD9849 /* GRDB */; };
 /* End PBXBuildFile section */
 
@@ -32,6 +33,7 @@
 			files = (
 				AC76B32F2FEC18140085361D /* MLXLLM in Frameworks */,
 				AC76B3312FEC18140085361D /* MLXLMCommon in Frameworks */,
+				ACAB003E2FED9D3F00AF9B49 /* WhisperKit in Frameworks */,
 				AC76B3402FEC18140085361D /* MLXEmbedders in Frameworks */,
 				ACBC618E2FEA6A2600CD9849 /* GRDB in Frameworks */,
 			);
@@ -80,6 +82,7 @@
 				AC76B32E2FEC18140085361D /* MLXLLM */,
 				AC76B3302FEC18140085361D /* MLXLMCommon */,
 				AC76B3422FEC18140085361D /* MLXEmbedders */,
+				ACAB003D2FED9D3F00AF9B49 /* WhisperKit */,
 			);
 			productName = Aranyak;
 			productReference = AC154EA02FD58A1B00A56E3F /* Aranyak.app */;
@@ -112,6 +115,7 @@
 			packageReferences = (
 				ACBC618C2FEA6A2600CD9849 /* XCRemoteSwiftPackageReference "GRDB" */,
 				AC76B32D2FEC18140085361D /* XCRemoteSwiftPackageReference "mlx-swift-examples" */,
+				ACAB003C2FED9D3F00AF9B49 /* XCRemoteSwiftPackageReference "WhisperKit" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = AC154EA12FD58A1B00A56E3F /* Products */;
@@ -365,6 +369,14 @@
 				minimumVersion = 2.29.1;
 			};
 		};
+		ACAB003C2FED9D3F00AF9B49 /* XCRemoteSwiftPackageReference "WhisperKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/argmaxinc/WhisperKit";
+			requirement = {
+				branch = main;
+				kind = branch;
+			};
+		};
 		ACBC618C2FEA6A2600CD9849 /* XCRemoteSwiftPackageReference "GRDB" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/groue/GRDB.swift";
@@ -390,6 +402,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = AC76B32D2FEC18140085361D /* XCRemoteSwiftPackageReference "mlx-swift-examples" */;
 			productName = MLXEmbedders;
+		};
+		ACAB003D2FED9D3F00AF9B49 /* WhisperKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = ACAB003C2FED9D3F00AF9B49 /* XCRemoteSwiftPackageReference "WhisperKit" */;
+			productName = WhisperKit;
 		};
 		ACBC618D2FEA6A2600CD9849 /* GRDB */ = {
 			isa = XCSwiftPackageProductDependency;

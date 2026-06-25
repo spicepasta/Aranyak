@@ -19,16 +19,23 @@ final class Conversation {
     @Relationship(deleteRule: .cascade, inverse: \ChatMessage.conversation)
     var messages: [ChatMessage] = []
 
+    /// Rolling summary of the conversation, updated after every assistant reply
+    /// (fire-and-forget). When present, the prompt uses this + last 1-2 raw turns
+    /// instead of the full history — keeps FM well within its 4K window.
+    var summary: String?
+
     init(
         id: UUID = UUID(),
         title: String,
         createdAt: Date = .now,
-        updatedAt: Date = .now
+        updatedAt: Date = .now,
+        summary: String? = nil
     ) {
         self.id = id
         self.title = title
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.summary = summary
     }
 
     /// A short title derived from the first user message.

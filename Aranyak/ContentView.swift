@@ -106,6 +106,25 @@ struct ContentView: View {
             }
         }
         .background(Color(.systemGroupedBackground))
+        .overlay {
+            if noteStore.isReindexing || noteStore.isBuildingMemory {
+                ZStack {
+                    Color(.systemBackground).opacity(0.85).ignoresSafeArea()
+                    VStack(spacing: 16) {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .scaleEffect(1.3)
+                        Text("Bringing your journal's memory up to date…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 40)
+                    }
+                }
+                .transition(.opacity)
+                .animation(.easeInOut(duration: 0.3), value: noteStore.isReindexing || noteStore.isBuildingMemory)
+            }
+        }
         .dismissKeyboardOnTap()
         .confirmationDialog("Sort notes", isPresented: $showSortDialog, titleVisibility: .visible) {
             ForEach(NoteSortOrder.allCases) { order in

@@ -53,44 +53,44 @@ struct AranyakApp: App {
         ))
     }
 
-    /// Opens the SwiftData store, self-healing past an incompatible on-disk
-    /// schema. Pre-1.0 the local store is a disposable cache — notes re-seed and
-    /// the index rebuilds — so an incompatible schema (an attribute added in a
-    /// past build, passages moved to SearchIndex) resets the store instead of
-    /// crashing on launch. Replace with a versioned SchemaMigrationPlan before
-    /// there is real user data to preserve. See ROADMAP / migration-safety.
+    /// Opens the SwiftData store with a versioned migration plan. On a schema
+    /// error, only the *derived* search index is deleted (it rebuilds from notes
+    /// via reconcileIndex). The notes store (default.store*) is NEVER deleted —
+    /// those are the user's memories and cannot be recreated from the index.
+    /// If the store still fails after clearing the derived index, crash loudly;
+    /// silent data loss is worse than a visible crash.
     private static func makeContainer() -> ModelContainer {
         func build() throws -> ModelContainer {
-            try ModelContainer(for: Note.self, Conversation.self, ChatMessage.self)
+            let schema = Schema([Note.self, Conversation.self, ChatMessage.self])
+            let config = ModelConfiguration(schema: schema)
+            return try ModelContainer(
+                for: schema,
+                migrationPlan: AranyakMigrationPlan.self,
+                configurations: config
+            )
         }
         do {
             return try build()
         } catch {
-            logger.error("Store open failed; resetting local store: \(error.localizedDescription, privacy: .public)")
-            resetLocalStores()
+            logger.error("Store open failed; resetting derived index only (notes preserved): \(error.localizedDescription, privacy: .public)")
+            resetDerivedIndex()
             do {
                 return try build()
             } catch {
-                fatalError("Failed to create the Aranyak data store after reset: \(error)")
+                fatalError("Aranyak could not open its data store even after clearing the derived index. Error: \(error)")
             }
         }
     }
 
-    /// Deletes the SwiftData store and the derived search index together, so a
-    /// reset rebuilds both from seed rather than leaving the index pointing at
-    /// note IDs that no longer exist.
-    private static func resetLocalStores() {
+    /// Deletes ONLY the rebuildable search index. The SwiftData notes store
+    /// (default.store*) is never touched — it is the protected source of truth.
+    /// The index is reconstructed from notes on next launch via reconcileIndex.
+    private static func resetDerivedIndex() {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
-        let files = [
-            "default.store", "default.store-wal", "default.store-shm",
-            "search.sqlite", "search.sqlite-wal", "search.sqlite-shm"
-        ]
+        let files = ["search.sqlite", "search.sqlite-wal", "search.sqlite-shm"]
         for name in files {
             try? FileManager.default.removeItem(at: support.appendingPathComponent(name))
         }
-        // Re-seed starter notes on the now-empty store (the flag outlives the
-        // store, so without this a reset leaves an empty app).
-        UserDefaults.standard.removeObject(forKey: NoteStore.didSeedDefaultsKey)
     }
 
     var body: some Scene {
