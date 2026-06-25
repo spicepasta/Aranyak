@@ -1,0 +1,295 @@
+//
+//  SettingsView.swift
+//  Aranyak
+//
+//  Profile stats + the ASK-mode model switcher. Apple Foundation Models is the
+//  default; other models download on-device from Hugging Face. (Generation is
+//  wired into ASK later — this is the switcher shell.)
+//
+
+import SwiftUI
+import SwiftData
+
+struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(ModelCatalogManager.self) private var models
+    @Environment(NoteStore.self) private var noteStore
+    @Environment(ChatStore.self) private var chatStore
+
+    @Query private var notes: [Note]
+    @Query private var conversations: [Conversation]
+    @State private var chunkCount = 0
+
+    @State private var newModelName = ""
+    @State private var newModelURL = ""
+    @State private var newModelGated = false
+    @State private var addModelError = false
+
+    #if DEBUG
+    @State private var evalSummary: String?
+    @State private var isRunningEval = false
+    #endif
+
+    var body: some View {
+        @Bindable var models = models
+
+        NavigationStack {
+            List {
+                profileSection
+
+                Section {
+                    foundationRow
+                    ForEach(models.catalog) { model in
+                        modelRow(model)
+                    }
+                } header: {
+                    Text("ASK model")
+                } footer: {
+                    Text("Apple Foundation Models answers by default. A downloaded model runs on-device via MLX once selected. Swipe a model to delete it.")
+                }
+
+                Section("Hugging Face access") {
+                    SecureField("Access token (for gated models)", text: $models.huggingFaceToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Text("Some models (e.g. Gemma) are gated. Paste a token from huggingface.co/settings/tokens and accept the model's license there. Stored in your Keychain.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                addModelSection
+
+                #if DEBUG
+                evalSection
+                #endif
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .task {
+                chunkCount = await noteStore.passageCount()
+            }
+        }
+    }
+
+    #if DEBUG
+    private var evalSection: some View {
+        Section {
+            Button {
+                Task {
+                    isRunningEval = true
+                    let report = await chatStore.runRetrievalEval()
+                    evalSummary = report.summary
+                    isRunningEval = false
+                }
+            } label: {
+                HStack {
+                    Text("Run retrieval eval")
+                    Spacer()
+                    if isRunningEval { ProgressView() }
+                }
+            }
+            .disabled(isRunningEval)
+
+            if let evalSummary {
+                Text(evalSummary)
+                    .font(.caption).monospaced()
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Developer")
+        } footer: {
+            Text("Runs the fixed retrieval eval over the current notes; full per-case results are in the console (category: Eval).")
+        }
+    }
+    #endif
+
+    // MARK: - Add a model
+
+    private var addModelSection: some View {
+        Section {
+            TextField("Name (optional)", text: $newModelName)
+            TextField("MLX model repo (org/name) or URL", text: $newModelURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            Toggle("Gated (needs token)", isOn: $newModelGated)
+            Button("Add model") { addModel() }
+                .disabled(newModelURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if addModelError {
+                Text("Couldn't read that. Use an MLX repo id like mlx-community/Qwen2.5-3B-Instruct-4bit, or its huggingface.co URL.")
+                    .font(.caption).foregroundStyle(.red)
+            }
+        } header: {
+            Text("Add a model")
+        } footer: {
+            Text("Add any appropriately sized MLX model by its Hugging Face repo. For gated repos, set your access token above and toggle Gated. Runs on-device via MLX.")
+        }
+    }
+
+    private func addModel() {
+        if models.addCustomModel(name: newModelName, urlString: newModelURL, gated: newModelGated) {
+            newModelName = ""
+            newModelURL = ""
+            newModelGated = false
+            addModelError = false
+        } else {
+            addModelError = true
+        }
+    }
+
+    // MARK: - Profile
+
+    private var profileSection: some View {
+        Section("Profile") {
+            statRow("Entries", notes.isEmpty ? "—" : "\(notes.count)")
+            statRow("Conversations", conversations.isEmpty ? "—" : "\(conversations.count)")
+            statRow("Indexed passages", chunkCount == 0 ? "—" : "\(chunkCount)")
+            statRow("Models on device", byteString(models.totalInstalledBytes))
+            if let span = journalSpan {
+                statRow("Journal span", span)
+            }
+        }
+    }
+
+    private func statRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.primary)
+            Spacer()
+            Text(value).foregroundStyle(.secondary)
+        }
+    }
+
+    private var journalSpan: String? {
+        let dates = notes.map(\.createdAt)
+        guard let first = dates.min(), let last = dates.max() else { return nil }
+        let from = first.formatted(date: .abbreviated, time: .omitted)
+        let to = last.formatted(date: .abbreviated, time: .omitted)
+        return from == to ? from : "\(from) – \(to)"
+    }
+
+    // MARK: - Model rows
+
+    private var foundationRow: some View {
+        Button {
+            models.activate(.foundation)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Apple Foundation Models")
+                        .font(.subheadline).fontWeight(.semibold)
+                        .foregroundStyle(.primary)
+                    Text("Built-in · on-device · always available")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if models.active == .foundation {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func modelRow(_ model: GenerationModel) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.name)
+                    .font(.subheadline).fontWeight(.semibold)
+                Text(model.detail)
+                    .font(.caption).foregroundStyle(.secondary)
+                subtitle(for: model)
+            }
+            Spacer()
+            control(for: model)
+        }
+        .swipeActions {
+            if !model.builtIn {
+                Button(role: .destructive) {
+                    models.removeCustomModel(model)
+                } label: {
+                    Label("Remove", systemImage: "trash")
+                }
+            } else if models.state(for: model) == .downloaded {
+                Button(role: .destructive) {
+                    models.delete(model)
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func subtitle(for model: GenerationModel) -> some View {
+        if case .failed(let message) = models.state(for: model) {
+            Text(message).font(.caption2).foregroundStyle(.red)
+        } else {
+            Text(storageLabel(for: model))
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
+    }
+
+    /// Storage shown alongside the model name: the actual on-device size once
+    /// downloaded, otherwise the approximate download size.
+    private func storageLabel(for model: GenerationModel) -> String {
+        let downloaded = models.state(for: model) == .downloaded
+        let bytes = downloaded ? ModelStorage.installedSize(model) : model.approxSizeBytes
+        var parts = [byteString(bytes)]
+        if downloaded { parts.append("on device") }
+        if model.gated { parts.append("gated") }
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func control(for model: GenerationModel) -> some View {
+        switch models.state(for: model) {
+        case .notDownloaded:
+            Button {
+                models.download(model)
+            } label: {
+                Image(systemName: "arrow.down.circle").font(.title3)
+            }
+            .buttonStyle(.borderless)
+
+        case .downloading(let progress):
+            HStack(spacing: 8) {
+                Text("\(Int(progress * 100))%")
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                Button {
+                    models.cancelDownload(model)
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+
+        case .downloaded:
+            if models.active == .downloaded(model.id) {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+            } else {
+                Button("Use") { models.activate(.downloaded(model.id)) }
+                    .buttonStyle(.borderless)
+            }
+
+        case .failed:
+            Button {
+                models.download(model)
+            } label: {
+                Image(systemName: "arrow.clockwise.circle").font(.title3)
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    private func byteString(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}

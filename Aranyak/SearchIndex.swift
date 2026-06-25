@@ -1,0 +1,525 @@
+//
+//  SearchIndex.swift
+//  Aranyak
+//
+//  The retrieval store, backed by GRDB (SQLite). This is where note passages
+//  and their embeddings now live — migrated OUT of SwiftData so the vector
+//  math and keyword search run off the SwiftData main context, and so FTS5
+//  (which SwiftData can't express) gives us real BM25 keyword ranking.
+//
+//  SwiftData remains the source of truth for note *content*; this index is a
+//  shadow keyed by the note's stable UUID. NoteStore keeps the two in sync on
+//  every write, and a launch backfill reconciles anything missing.
+//
+//  Thread-safe and Sendable: a GRDB DatabaseQueue serializes all access, and
+//  every method is async, so MainActor callers never block on disk I/O.
+//
+
+import Foundation
+import GRDB
+import NaturalLanguage
+
+/// One indexed passage: which note it belongs to, its order, text, and vector.
+struct IndexedChunk: Sendable {
+    let noteID: UUID
+    let order: Int
+    let text: String
+    let embedding: [Float]
+}
+
+final class SearchIndex: Sendable {
+    private let dbQueue: DatabaseQueue
+
+    /// Opens (creating if needed) the index database at `url` and runs migrations.
+    init(url: URL) throws {
+        dbQueue = try DatabaseQueue(path: url.path)
+        try Self.migrator.migrate(dbQueue)
+    }
+
+    private init(queue: DatabaseQueue) throws {
+        dbQueue = queue
+        try Self.migrator.migrate(dbQueue)
+    }
+
+    /// An in-memory index for previews and tests.
+    static func inMemory() throws -> SearchIndex {
+        try SearchIndex(queue: DatabaseQueue())
+    }
+
+    /// The on-disk location: Application Support/search.sqlite, excluded from
+    /// iCloud backup (it's a rebuildable derivative of the notes).
+    static func defaultURL() throws -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        var url = base.appendingPathComponent("search.sqlite")
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        return url
+    }
+
+    // MARK: - Schema
+
+    private static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("v1-chunks-fts") { db in
+            try db.execute(sql: """
+                CREATE TABLE chunk (
+                    id INTEGER PRIMARY KEY,
+                    note_id TEXT NOT NULL,
+                    ord INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    embedding BLOB NOT NULL
+                );
+                """)
+            try db.execute(sql: "CREATE INDEX idx_chunk_note ON chunk(note_id);")
+
+            // External-content FTS5 over chunk text, kept in sync by triggers.
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE chunk_fts USING fts5(
+                    text,
+                    content='chunk',
+                    content_rowid='id'
+                );
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER chunk_ai AFTER INSERT ON chunk BEGIN
+                    INSERT INTO chunk_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER chunk_ad AFTER DELETE ON chunk BEGIN
+                    INSERT INTO chunk_fts(chunk_fts, rowid, text) VALUES('delete', old.id, old.text);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER chunk_au AFTER UPDATE ON chunk BEGIN
+                    INSERT INTO chunk_fts(chunk_fts, rowid, text) VALUES('delete', old.id, old.text);
+                    INSERT INTO chunk_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                """)
+        }
+        migrator.registerMigration("v2-index-meta") { db in
+            // Key/value store for index-level metadata — notably the embedding
+            // model that produced the current vectors (Step 0 stamp).
+            try db.execute(sql: """
+                CREATE TABLE index_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """)
+        }
+        migrator.registerMigration("v3-entities") { db in
+            // Per-chunk classification (fact / reflection / event), nullable
+            // until extraction runs.
+            try db.execute(sql: "ALTER TABLE chunk ADD COLUMN chunk_type TEXT")
+
+            // Extracted entities. Identity is (name, type, descriptor) compared
+            // case-insensitively, so "Dave (cousin)" and "Dave (from school)"
+            // are distinct rows — the disambiguation requirement.
+            try db.execute(sql: """
+                CREATE TABLE entity (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    descriptor TEXT NOT NULL DEFAULT ''
+                );
+                """)
+            try db.execute(sql: "CREATE UNIQUE INDEX uq_entity ON entity(lower(name), type, lower(descriptor));")
+
+            // Which notes mention which entities (many-to-many).
+            try db.execute(sql: """
+                CREATE TABLE note_entity (
+                    note_id TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    PRIMARY KEY (note_id, entity_id)
+                );
+                """)
+            try db.execute(sql: "CREATE INDEX idx_note_entity_entity ON note_entity(entity_id);")
+        }
+        migrator.registerMigration("v4-enrichment") { db in
+            // Tracks which notes have had extraction run, so the backfill is
+            // idempotent and a note with genuinely no entities isn't re-processed
+            // on every launch.
+            try db.execute(sql: """
+                CREATE TABLE note_enrichment (
+                    note_id TEXT PRIMARY KEY
+                );
+                """)
+        }
+        migrator.registerMigration("v5-tags") { db in
+            // The controlled tag vocabulary. `norm` (lowercased name) is the
+            // exact-match key; `embedding` powers synonym snapping; `uses` and
+            // `updated_at` drive the agentic consolidation/prune pass.
+            try db.execute(sql: """
+                CREATE TABLE tag (
+                    id INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    norm TEXT NOT NULL UNIQUE,
+                    embedding BLOB,
+                    uses INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+                """)
+        }
+        return migrator
+    }
+
+    // MARK: - Enrichment tracking
+
+    func markEnriched(noteID: UUID) async throws {
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "INSERT OR IGNORE INTO note_enrichment (note_id) VALUES (?)",
+                arguments: [noteID.uuidString]
+            )
+        }
+    }
+
+    func enrichedNoteIDs() async throws -> Set<UUID> {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT note_id FROM note_enrichment")
+            return Set(rows.compactMap { UUID(uuidString: $0["note_id"]) })
+        }
+    }
+
+    // MARK: - Index metadata (embedding model stamp)
+
+    private static let embeddingModelKey = "embedding_model_id"
+
+    func storedEmbeddingModelID() async throws -> String? {
+        try await dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT value FROM index_meta WHERE key = ?",
+                arguments: [Self.embeddingModelKey]
+            )
+        }
+    }
+
+    func setEmbeddingModelID(_ id: String) async throws {
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                arguments: [Self.embeddingModelKey, id]
+            )
+        }
+    }
+
+    /// Drops every passage — used before a full re-index when the embedding
+    /// model changes (old vectors aren't comparable to new ones). Entities and
+    /// links are independent of the embedding model, so they're left intact.
+    func removeAllChunks() async throws {
+        try await dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM chunk")
+        }
+    }
+
+    // MARK: - Extraction results (entities, chunk types)
+
+    /// An extracted mention to resolve + link. Identity is (name, type,
+    /// descriptor), case-insensitive.
+    struct EntityMention: Sendable {
+        let name: String
+        let type: String
+        let descriptor: String
+    }
+
+    /// Resolves each mention to an entity (find-or-create) and links it to the
+    /// note, replacing the note's previous links. Distinct descriptors for the
+    /// same name produce distinct entities (e.g. cousin Dave vs Dave from school).
+    func linkEntities(noteID: UUID, mentions: [EntityMention]) async throws {
+        let key = noteID.uuidString
+        try await dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM note_entity WHERE note_id = ?", arguments: [key])
+            for mention in mentions {
+                let name = mention.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let type = mention.type
+                let descriptor = mention.descriptor.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                let existingID = try Int64.fetchOne(db, sql: """
+                    SELECT id FROM entity
+                    WHERE lower(name) = ? AND type = ? AND lower(descriptor) = ?
+                    """, arguments: [name.lowercased(), type, descriptor.lowercased()])
+
+                let entityID: Int64
+                if let existingID {
+                    entityID = existingID
+                } else {
+                    try db.execute(
+                        sql: "INSERT INTO entity (name, type, descriptor) VALUES (?, ?, ?)",
+                        arguments: [name, type, descriptor]
+                    )
+                    entityID = db.lastInsertedRowID
+                }
+                try db.execute(
+                    sql: "INSERT OR IGNORE INTO note_entity (note_id, entity_id) VALUES (?, ?)",
+                    arguments: [key, entityID]
+                )
+            }
+        }
+    }
+
+    /// Sets the classification for a note's chunks, addressed by their order.
+    func setChunkTypes(noteID: UUID, typesByOrder: [Int: String]) async throws {
+        let key = noteID.uuidString
+        try await dbQueue.write { db in
+            for (order, type) in typesByOrder {
+                try db.execute(
+                    sql: "UPDATE chunk SET chunk_type = ? WHERE note_id = ? AND ord = ?",
+                    arguments: [type, key, order]
+                )
+            }
+        }
+    }
+
+    /// Note IDs linked to an entity whose name matches (case-insensitive) — the
+    /// hook a retrieval pre-filter will use (query mentions "coffee" → these notes).
+    func noteIDs(forEntityName name: String) async throws -> Set<UUID> {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return [] }
+        return try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT DISTINCT ne.note_id AS note_id
+                FROM note_entity ne
+                JOIN entity e ON e.id = ne.entity_id
+                WHERE lower(e.name) = ?
+                """, arguments: [trimmed])
+            return Set(rows.compactMap { UUID(uuidString: $0["note_id"]) })
+        }
+    }
+
+    // MARK: - Writes
+
+    /// Replaces all chunks for a note (delete-then-insert), so re-indexing an
+    /// edited note never leaves stale passages behind.
+    func replaceChunks(noteID: UUID, chunks: [(order: Int, text: String, embedding: [Float])]) async throws {
+        let key = noteID.uuidString
+        try await dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM chunk WHERE note_id = ?", arguments: [key])
+            for chunk in chunks {
+                try db.execute(
+                    sql: "INSERT INTO chunk (note_id, ord, text, embedding) VALUES (?, ?, ?, ?)",
+                    arguments: [key, chunk.order, chunk.text, Self.encode(chunk.embedding)]
+                )
+            }
+        }
+    }
+
+    func deleteChunks(noteID: UUID) async throws {
+        let key = noteID.uuidString
+        try await dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM chunk WHERE note_id = ?", arguments: [key])
+            try db.execute(sql: "DELETE FROM note_entity WHERE note_id = ?", arguments: [key])
+            try db.execute(sql: "DELETE FROM note_enrichment WHERE note_id = ?", arguments: [key])
+        }
+    }
+
+    // MARK: - Reads
+
+    /// Note IDs that already have at least one indexed chunk — used by the
+    /// launch backfill to find notes that still need indexing.
+    func indexedNoteIDs() async throws -> Set<UUID> {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT DISTINCT note_id FROM chunk")
+            return Set(rows.compactMap { UUID(uuidString: $0["note_id"]) })
+        }
+    }
+
+    func passageCount() async throws -> Int {
+        try await dbQueue.read { db in
+            try Int.fetchOne(db, sql: "SELECT count(*) FROM chunk") ?? 0
+        }
+    }
+
+    /// All chunks, for in-memory vector ranking + snippet selection. One read
+    /// per query; fine for a personal corpus. Past ~10k vectors this is where
+    /// an ANN index (sqlite-vec) slots in — same database.
+    func allChunks() async throws -> [IndexedChunk] {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT note_id, ord, text, embedding FROM chunk")
+            return rows.compactMap { row in
+                guard let id = UUID(uuidString: row["note_id"]) else { return nil }
+                let data: Data = row["embedding"]
+                return IndexedChunk(noteID: id, order: row["ord"], text: row["text"], embedding: Self.decode(data))
+            }
+        }
+    }
+
+    /// FTS5 keyword ranking: note IDs best-first by bm25 (lower = better),
+    /// de-duplicated to the best-scoring chunk per note.
+    func keywordRankedNoteIDs(query: String, limit: Int) async throws -> [UUID] {
+        guard let match = Self.ftsQuery(query) else { return [] }
+        return try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT c.note_id AS note_id, MIN(bm25(chunk_fts)) AS rank
+                FROM chunk_fts
+                JOIN chunk c ON c.id = chunk_fts.rowid
+                WHERE chunk_fts MATCH ?
+                GROUP BY c.note_id
+                ORDER BY rank ASC
+                LIMIT ?
+                """, arguments: [match, limit])
+            return rows.compactMap { UUID(uuidString: $0["note_id"]) }
+        }
+    }
+
+    // MARK: - Tags (controlled vocabulary)
+
+    /// A tag proposed by extraction, with its embedding for synonym snapping.
+    struct TagProposal: Sendable {
+        let name: String
+        let embedding: [Float]?
+    }
+
+    /// A canonical tag row.
+    struct TagRecord: Sendable, Identifiable {
+        let id: Int64
+        let name: String
+        let norm: String
+        let embedding: [Float]?
+        let uses: Int
+        let updatedAt: Date
+    }
+
+    /// One consolidation step: fold `dropIDs` into `keepID`.
+    struct TagMerge: Sendable {
+        let keepID: Int64
+        let dropIDs: [Int64]
+        let addedUses: Int
+    }
+
+    /// Resolves proposed tags to canonical names: exact normalized match →
+    /// reuse; else snap to the nearest existing tag with cosine ≥ threshold;
+    /// else create. Bumps `uses`. Returns the canonical names (deduped, in order).
+    func resolveTags(_ proposals: [TagProposal], snapThreshold: Float) async throws -> [String] {
+        let now = Date().timeIntervalSince1970
+        return try await dbQueue.write { db -> [String] in
+            struct Existing { let id: Int64; let name: String; let norm: String; let embedding: [Float]? }
+            var existing = try Row.fetchAll(db, sql: "SELECT id, name, norm, embedding FROM tag").map { row -> Existing in
+                let data: Data? = row["embedding"]
+                return Existing(id: row["id"], name: row["name"], norm: row["norm"], embedding: data.map { Self.decode($0) })
+            }
+            var byNorm = Dictionary(existing.map { ($0.norm, $0) }, uniquingKeysWith: { first, _ in first })
+
+            var canonical: [String] = []
+            for proposal in proposals {
+                let name = proposal.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let norm = name.lowercased()
+
+                if let hit = byNorm[norm] {
+                    try db.execute(sql: "UPDATE tag SET uses = uses + 1, updated_at = ? WHERE id = ?", arguments: [now, hit.id])
+                    if hit.embedding == nil, let embedding = proposal.embedding {
+                        try db.execute(sql: "UPDATE tag SET embedding = ? WHERE id = ?", arguments: [Self.encode(embedding), hit.id])
+                    }
+                    canonical.append(hit.name)
+                    continue
+                }
+
+                if let embedding = proposal.embedding {
+                    var best: (name: String, id: Int64, score: Float)?
+                    for candidate in existing {
+                        guard let candidateEmbedding = candidate.embedding, candidateEmbedding.count == embedding.count else { continue }
+                        let score = VectorMath.dot(embedding, candidateEmbedding)
+                        if best == nil || score > best!.score { best = (candidate.name, candidate.id, score) }
+                    }
+                    if let best, best.score >= snapThreshold {
+                        try db.execute(sql: "UPDATE tag SET uses = uses + 1, updated_at = ? WHERE id = ?", arguments: [now, best.id])
+                        canonical.append(best.name)
+                        continue
+                    }
+                }
+
+                try db.execute(
+                    sql: "INSERT INTO tag (name, norm, embedding, uses, updated_at) VALUES (?, ?, ?, 1, ?)",
+                    arguments: [name, norm, proposal.embedding.map { Self.encode($0) }, now]
+                )
+                let inserted = Existing(id: db.lastInsertedRowID, name: name, norm: norm, embedding: proposal.embedding)
+                existing.append(inserted)
+                byNorm[norm] = inserted
+                canonical.append(name)
+            }
+
+            // De-dupe preserving order.
+            var seen = Set<String>()
+            return canonical.filter { seen.insert($0).inserted }
+        }
+    }
+
+    func allTags() async throws -> [TagRecord] {
+        try await dbQueue.read { db in
+            try Row.fetchAll(db, sql: "SELECT id, name, norm, embedding, uses, updated_at FROM tag").map { row in
+                let data: Data? = row["embedding"]
+                return TagRecord(
+                    id: row["id"],
+                    name: row["name"],
+                    norm: row["norm"],
+                    embedding: data.map { Self.decode($0) },
+                    uses: row["uses"],
+                    updatedAt: Date(timeIntervalSince1970: row["updated_at"])
+                )
+            }
+        }
+    }
+
+    /// Applies the agentic plan: fold merged tags into their canonical, then
+    /// delete pruned tags.
+    func applyTagConsolidation(merges: [TagMerge], pruneIDs: [Int64]) async throws {
+        guard !merges.isEmpty || !pruneIDs.isEmpty else { return }
+        try await dbQueue.write { db in
+            for merge in merges {
+                if merge.addedUses > 0 {
+                    try db.execute(sql: "UPDATE tag SET uses = uses + ? WHERE id = ?", arguments: [merge.addedUses, merge.keepID])
+                }
+                for dropID in merge.dropIDs {
+                    try db.execute(sql: "DELETE FROM tag WHERE id = ?", arguments: [dropID])
+                }
+            }
+            for id in pruneIDs {
+                try db.execute(sql: "DELETE FROM tag WHERE id = ?", arguments: [id])
+            }
+        }
+    }
+
+    /// Clears tag embeddings — called when the embedding model changes, since
+    /// vectors from different models aren't comparable. They recompute on next use.
+    func clearTagEmbeddings() async throws {
+        try await dbQueue.write { db in
+            try db.execute(sql: "UPDATE tag SET embedding = NULL")
+        }
+    }
+
+    // MARK: - Encoding
+
+    private static func encode(_ vector: [Float]) -> Data {
+        vector.withUnsafeBytes { Data($0) }
+    }
+
+    private static func decode(_ data: Data) -> [Float] {
+        let count = data.count / MemoryLayout<Float>.stride
+        guard count > 0 else { return [] }
+        return data.withUnsafeBytes { raw -> [Float] in
+            guard let base = raw.bindMemory(to: Float.self).baseAddress else { return [] }
+            return Array(UnsafeBufferPointer(start: base, count: count))
+        }
+    }
+
+    /// Turns a free-text query into a safe FTS5 MATCH expression: word tokens,
+    /// each quoted (so punctuation can't inject FTS operators), OR-joined for
+    /// recall — vector similarity + RRF re-rank for precision afterwards.
+    private static func ftsQuery(_ query: String) -> String? {
+        let lowered = query.lowercased()
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = lowered
+        var terms: [String] = []
+        tokenizer.enumerateTokens(in: lowered.startIndex..<lowered.endIndex) { range, _ in
+            let token = lowered[range].trimmingCharacters(in: .whitespaces)
+            if !token.isEmpty { terms.append("\"\(token)\"") }
+            return true
+        }
+        guard !terms.isEmpty else { return nil }
+        return terms.joined(separator: " OR ")
+    }
+}

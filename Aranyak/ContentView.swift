@@ -1,0 +1,173 @@
+//
+//  ContentView.swift
+//  Aranyak
+//
+//  Root screen. Fixed header + composer; the middle area slides between
+//  TELL (notes grid) and ASK (chat). In ASK mode a sidebar of past
+//  conversations slides in from the left over a dimmed backdrop.
+//
+
+import SwiftUI
+import SwiftData
+
+/// Drives the new-note sheet; `dictate` auto-starts voice input on open.
+private struct NewNoteRequest: Identifiable {
+    let id = UUID()
+    let dictate: Bool
+}
+
+struct ContentView: View {
+    @Environment(NoteStore.self) private var noteStore
+    @Environment(ChatStore.self) private var store
+
+    @State private var mode: ComposerMode = .tell
+    @State private var searchText = ""
+    @State private var composerText = ""
+    @State private var showSidebar = false
+    @State private var showSettings = false
+    @State private var sortOrder: NoteSortOrder = .newest
+    @State private var showSortDialog = false
+    @State private var newNote: NewNoteRequest?
+
+    private let sidebarWidth: CGFloat = 300
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            mainContent
+
+            if showSidebar {
+                Color.black.opacity(0.4)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+                    .onTapGesture { closeSidebar() }
+
+                SidebarView(
+                    store: store,
+                    onNewChat: {
+                        store.newChat()
+                        closeSidebar()
+                    },
+                    onSelect: { conversation in
+                        store.select(conversation)
+                        closeSidebar()
+                    }
+                )
+                .frame(width: sidebarWidth)
+                .transition(.move(edge: .leading))
+                .zIndex(1)
+            }
+        }
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: showSidebar)
+        .task {
+            await noteStore.seedStarterNotesIfNeeded()
+            await noteStore.reconcileIndex()
+        }
+    }
+
+    // MARK: - Main column
+
+    private var mainContent: some View {
+        VStack(spacing: 0) {
+            HeaderBar(
+                mode: mode,
+                onLeading: {
+                    if mode == .ask { openSidebar() } else { showSettings = true }
+                },
+                onTrailing: {
+                    if mode == .ask { store.newChat() } else { showSortDialog = true }
+                }
+            )
+            .padding(.horizontal, 20)
+            .padding(.top, 8)
+            .padding(.bottom, 16)
+
+            ZStack {
+                if mode == .tell {
+                    TellView(searchText: $searchText, sortOrder: sortOrder)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                } else {
+                    AskView(store: store, onSuggestion: { suggestion in
+                        store.send(suggestion)
+                    })
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            if mode == .tell {
+                TellComposerBar(
+                    mode: $mode,
+                    onWrite: { newNote = NewNoteRequest(dictate: false) },
+                    onSpeak: { newNote = NewNoteRequest(dictate: true) }
+                )
+            } else {
+                ComposerBar(text: $composerText, mode: $mode, onSend: handleSend)
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+        .dismissKeyboardOnTap()
+        .confirmationDialog("Sort notes", isPresented: $showSortDialog, titleVisibility: .visible) {
+            ForEach(NoteSortOrder.allCases) { order in
+                Button(order.rawValue) { sortOrder = order }
+            }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
+        }
+        .sheet(item: $newNote) { request in
+            NoteEditorView(autoStartDictation: request.dictate)
+        }
+    }
+
+    // MARK: - Actions
+
+    private func handleSend() {
+        let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // The composer is only shown in ASK mode now; TELL composes notes via
+        // the full editor (see TellComposerBar / NewNoteRequest).
+        store.send(composerText)
+        composerText = ""
+    }
+
+    private func openSidebar() {
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+            showSidebar = true
+        }
+    }
+
+    private func closeSidebar() {
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+            showSidebar = false
+        }
+    }
+}
+
+#Preview {
+    let container = try! ModelContainer(
+        for: Note.self, Conversation.self, ChatMessage.self,
+        configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+    )
+    let context = container.mainContext
+    for note in Note.starterNotes() { context.insert(note) }
+
+    let manager = ModelCatalogManager()
+    let runtime = LocalModelRuntime(
+        makeEmbedder: { MLXEmbedder(downloadBase: ModelStorage.hubDownloadBase(), token: nil) },
+        generate: { prompt in try await manager.generate(prompt: prompt) },
+        isGenerationAvailable: { await manager.isGenerationAvailable },
+        engineLabel: { await manager.activeEngineLabel() }
+    )
+    let searchIndex = try! SearchIndex.inMemory()
+    return ContentView()
+        .environment(NoteStore(context: context, runtime: runtime, searchIndex: searchIndex))
+        .environment(ChatStore(
+            context: context,
+            retriever: Retriever(context: context, runtime: runtime, searchIndex: searchIndex),
+            runtime: runtime
+        ))
+        .environment(manager)
+        .modelContainer(container)
+}

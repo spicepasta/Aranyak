@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Xcode — user state & build artifacts
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager (keep Package.resolved; it pins dependency versions)
+.build/
+.swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
+
+# Local agent state and unrelated tooling living in this folder
+.claude/
+claude-setup-main/
