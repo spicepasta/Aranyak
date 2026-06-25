@@ -53,21 +53,25 @@ struct AranyakApp: App {
         ))
     }
 
-    /// Opens the SwiftData store with a versioned migration plan. On a schema
-    /// error, only the *derived* search index is deleted (it rebuilds from notes
-    /// via reconcileIndex). The notes store (default.store*) is NEVER deleted —
-    /// those are the user's memories and cannot be recreated from the index.
-    /// If the store still fails after clearing the derived index, crash loudly;
-    /// silent data loss is worse than a visible crash.
+    /// Opens the SwiftData store. Additive-optional schema changes (e.g.
+    /// Conversation.summary) migrate automatically via SwiftData's implicit
+    /// lightweight migration, which preserves existing notes. On a schema error,
+    /// only the *derived* search index is deleted (it rebuilds from notes via
+    /// reconcileIndex). The notes store (default.store*) is NEVER deleted — those
+    /// are the user's memories and cannot be recreated from the index. If the
+    /// store still fails after clearing the derived index, crash loudly; silent
+    /// data loss is worse than a visible crash.
+    ///
+    /// Note: do NOT pass an explicit `migrationPlan` whose VersionedSchemas point
+    /// at the live model types — every version would share the same checksum and
+    /// SwiftData throws an uncatchable "Duplicate version checksums detected"
+    /// NSException at init. Explicit plans are only needed for non-additive
+    /// transforms, and each version must carry its own frozen model snapshot.
     private static func makeContainer() -> ModelContainer {
         func build() throws -> ModelContainer {
             let schema = Schema([Note.self, Conversation.self, ChatMessage.self])
             let config = ModelConfiguration(schema: schema)
-            return try ModelContainer(
-                for: schema,
-                migrationPlan: AranyakMigrationPlan.self,
-                configurations: config
-            )
+            return try ModelContainer(for: schema, configurations: config)
         }
         do {
             return try build()
