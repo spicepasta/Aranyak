@@ -20,6 +20,7 @@ enum GroundedPrompt {
     static let broadSnippetCharacterLimit = 240
     static let maxHistoryTurns = 6
     static let historyCharacterLimit = 220
+    static let summaryCharacterLimit = 600
 
     /// One prior turn of the conversation, as a plain value (no SwiftData).
     struct Turn: Sendable {
@@ -30,7 +31,9 @@ enum GroundedPrompt {
     /// - Parameter synthesize: when true (broad/overview questions), the model
     ///   is told to weave together MANY notes for wide coverage rather than
     ///   answering from one.
-    static func build(question: String, passages: [RetrievedPassage], history: [Turn] = [], synthesize: Bool = false) -> String {
+    /// - Parameter summary: rolling conversation summary. When present, only
+    ///   the last 1-2 raw turns are included to keep the prompt tight.
+    static func build(question: String, passages: [RetrievedPassage], history: [Turn] = [], synthesize: Bool = false, summary: String? = nil) -> String {
         var lines: [String] = [persona, ""]
         lines.append("Today is \(Self.dateString(Date())).")
         lines.append("")
@@ -47,7 +50,7 @@ enum GroundedPrompt {
         lines.append("Answer the new question directly; don't repeat what you already said earlier in the conversation.")
         lines.append("")
 
-        appendHistory(history, to: &lines)
+        appendHistory(history, summary: summary, to: &lines)
         lines.append("Notes:")
         for (index, passage) in passages.enumerated() {
             lines.append("[\(index + 1)] \(passage.note.displayTitle) — \(Self.dateString(passage.note.createdAt)): \(passage.snippet)")
@@ -59,7 +62,7 @@ enum GroundedPrompt {
 
     /// Prompt for when no note is relevant. The model may answer general,
     /// non-personal questions, but must NOT fabricate personal history.
-    static func buildGeneral(question: String, history: [Turn] = []) -> String {
+    static func buildGeneral(question: String, history: [Turn] = [], summary: String? = nil) -> String {
         var lines: [String] = [
             persona,
             "",
@@ -68,7 +71,7 @@ enum GroundedPrompt {
             "The user's journal doesn't have notes relevant to this. Don't invent personal facts about them. If it's a general question, answer it naturally and briefly; otherwise let them know — warmly — that you don't have anything in their journal about it yet, and stay engaged.",
             ""
         ]
-        appendHistory(history, to: &lines)
+        appendHistory(history, summary: summary, to: &lines)
         lines.append("Question: \(question)")
         return lines.joined(separator: "\n")
     }
@@ -93,10 +96,23 @@ enum GroundedPrompt {
     Be warm, natural, and concise — a trusted friend, never clinical. Reply with just your message — no preamble, labels, or restating the question.
     """
 
-    private static func appendHistory(_ history: [Turn], to lines: inout [String]) {
-        guard !history.isEmpty else { return }
-        lines.append("Conversation so far:")
-        for turn in history.suffix(maxHistoryTurns) {
+    /// Emits conversation context. When a rolling `summary` is provided, it is
+    /// emitted first and only the last 2 raw turns are appended (keeps the
+    /// prompt well within FM's 4K window). Without a summary, up to
+    /// `maxHistoryTurns` raw turns are included as before.
+    private static func appendHistory(_ history: [Turn], summary: String?, to lines: inout [String]) {
+        let hasSummary = summary.map { !$0.isEmpty } ?? false
+
+        if hasSummary, let summary {
+            lines.append("Conversation summary: \(summary.prefix(summaryCharacterLimit))")
+            lines.append("")
+        }
+
+        let rawTurns = history.suffix(hasSummary ? 2 : maxHistoryTurns)
+        guard !rawTurns.isEmpty else { return }
+
+        lines.append(hasSummary ? "Recent exchange:" : "Conversation so far:")
+        for turn in rawTurns {
             let who = turn.isUser ? "You" : "Aranyak"
             let text = sanitize(turn.text).prefix(historyCharacterLimit)
             guard !text.isEmpty else { continue }

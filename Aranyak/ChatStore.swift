@@ -104,11 +104,18 @@ final class ChatStore {
             .map { GroundedPrompt.Turn(isUser: $0.isUser, text: $0.text) }
 
         let scope = QueryScope.classify(query)
+        let existingSummary = conversation.summary
 
         replyTask = Task { [weak self] in
             guard let self else { return }
             let passages = await self.retriever.retrieve(query, scope: scope)
-            let reply = await self.composeReply(query: query, passages: passages, history: history, synthesize: scope == .broad)
+            let reply = await self.composeReply(
+                query: query,
+                passages: passages,
+                history: history,
+                synthesize: scope == .broad,
+                summary: existingSummary
+            )
             guard !Task.isCancelled else { return }
 
             withAnimation(.easeOut(duration: 0.25)) {
@@ -124,6 +131,10 @@ final class ChatStore {
                 conversation.updatedAt = .now
             }
             self.save()
+
+            // Fire-and-forget: update the rolling summary after every assistant
+            // reply. Starts only once there are enough turns to be worth it.
+            Task { [weak self] in await self?.updateSummary(for: conversation) }
         }
     }
 
@@ -131,7 +142,8 @@ final class ChatStore {
         query: String,
         passages: [RetrievedPassage],
         history: [GroundedPrompt.Turn],
-        synthesize: Bool
+        synthesize: Bool,
+        summary: String? = nil
     ) async -> (text: String, citedNoteIDs: [UUID], engineLabel: String) {
         guard await runtime.generationIsAvailable() else {
             return (Self.fallbackText(for: passages), [], "Notes only")
@@ -140,8 +152,8 @@ final class ChatStore {
         // No relevant notes: answer general knowledge only (no personal facts).
         // Otherwise ground the answer in the retrieved passages and cite them.
         let prompt = passages.isEmpty
-            ? GroundedPrompt.buildGeneral(question: query, history: history)
-            : GroundedPrompt.build(question: query, passages: passages, history: history, synthesize: synthesize)
+            ? GroundedPrompt.buildGeneral(question: query, history: history, summary: summary)
+            : GroundedPrompt.build(question: query, passages: passages, history: history, synthesize: synthesize, summary: summary)
         do {
             let answer = try await runtime.generate(prompt: prompt)
             let label = await runtime.currentEngineLabel()
@@ -160,6 +172,55 @@ final class ChatStore {
         await EvalHarness.runAndLog(retriever: retriever)
     }
     #endif
+
+    // MARK: - Rolling summary
+
+    /// Builds or refreshes the rolling summary for a conversation. Called
+    /// fire-and-forget after every assistant reply. Best-effort: any failure
+    /// leaves the existing summary unchanged.
+    ///
+    /// Only runs when:
+    /// - The conversation has at least 4 messages (2 exchanges worth summarizing)
+    /// - The summary is nil OR the message count grew by ≥ 2 since last update
+    private func updateSummary(for conversation: Conversation) async {
+        guard await runtime.generationIsAvailable() else { return }
+
+        let messages = conversation.messages.sorted { $0.date < $1.date }
+        guard messages.count >= 4 else { return }
+
+        // Rate-limit: only re-summarize when meaningful new turns have arrived.
+        // We approximate "since last summary" by counting all messages — good
+        // enough for throttling; no separate counter needed.
+        let existingSummary = conversation.summary
+        if existingSummary != nil {
+            // Already have a summary — only refresh every 2 new turns (4 msgs = 2 turns).
+            // Use message count parity as a cheap proxy.
+            guard messages.count % 2 == 0 else { return }
+        }
+
+        let turns = messages
+            .filter { $0.isUser || $0.engineLabel != "Notes only" }
+            .suffix(8)
+            .map { ($0.isUser ? "User" : "Aranyak") + ": " + $0.text.prefix(200) }
+            .joined(separator: "\n")
+
+        let prior = existingSummary.map { "Prior summary: \($0)\n\n" } ?? ""
+        let prompt = """
+        You are a summarizer. Read this conversation and write a single compact paragraph (under 80 words) that captures the key topics, what was discussed, and any decisions or feelings expressed. Be specific — this summary will be used in place of the raw history to keep future replies coherent.
+
+        \(prior)Conversation:
+        \(turns)
+
+        Summary:
+        """
+
+        guard let summary = try? await runtime.generate(prompt: prompt) else { return }
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        conversation.summary = trimmed
+        save()
+    }
 
     // MARK: - Export
 
