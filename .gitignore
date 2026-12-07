@@ -19,3 +19,9 @@ build/
 # Local agent state and unrelated tooling living in this folder
 .claude/
 claude-setup-main/
+
+# Local planning notes
+ASK-QUALITY-PLAN.md
+MEMORY-*.md
+ROADMAP.md
+TODO.md
