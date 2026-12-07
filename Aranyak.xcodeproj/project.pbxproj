@@ -278,6 +278,7 @@
 				DEVELOPMENT_TEAM = 8766KUTYW5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Aranyak shows your upcoming events alongside your journal and lets the assistant plan with them. Calendar data never leaves your device.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Aranyak uses the microphone so you can speak your notes. Audio is transcribed on your device.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Aranyak transcribes your speech to text on your device.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -313,6 +314,7 @@
 				DEVELOPMENT_TEAM = 8766KUTYW5;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription = "Aranyak shows your upcoming events alongside your journal and lets the assistant plan with them. Calendar data never leaves your device.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Aranyak uses the microphone so you can speak your notes. Audio is transcribed on your device.";
 				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Aranyak transcribes your speech to text on your device.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
