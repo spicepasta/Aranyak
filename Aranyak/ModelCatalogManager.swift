@@ -4,7 +4,7 @@
 //
 //  Owns the ASK generation-model catalog: which models exist (built-in +
 //  user-added custom), their download state, the active selection (persisted),
-//  and the Hugging Face token. Models are MLX repos — downloads go through MLX's
+//  and the Hugging Face token. Models are MLX repos - downloads go through MLX's
 //  Hub downloader into a location we control (ModelStorage). This is the
 //  "what's on disk" manager, distinct from LocalModelRuntime ("what's in RAM").
 //  Defaults to Apple Foundation Models whenever nothing is downloaded/selected.
@@ -184,7 +184,7 @@ final class ModelCatalogManager {
     }
 
     /// Transient network failures worth retrying (DNS blips, dropped
-    /// connections, timeouts) — distinct from auth/404 which won't fix on retry.
+    /// connections, timeouts) - distinct from auth/404 which won't fix on retry.
     private static func isRetryable(_ error: Error) -> Bool {
         let ns = error as NSError
         guard ns.domain == NSURLErrorDomain else { return false }
@@ -222,11 +222,40 @@ final class ModelCatalogManager {
         persistActive()
     }
 
+    /// The resolved engine, cached across replies. Without this, a fresh
+    /// MLXInferenceEngine was constructed per generate() - and since the loaded
+    /// multi-GB ModelContainer lives on the engine instance, the model was
+    /// re-read from disk on EVERY message. Invalidation is by key: the active
+    /// selection or token changing resolves a new engine; the old one (and its
+    /// container) is released.
+    @ObservationIgnored private var cachedEngine: InferenceEngine?
+    @ObservationIgnored private var cachedEngineKey: String?
+
     /// The engine ASK generates with, honoring the active selection: a
     /// downloaded model runs via MLX when available, otherwise Apple Foundation
     /// Models. Gated on the model being installed so chat never triggers a
     /// multi-GB download mid-conversation.
     func makeInferenceEngine() -> InferenceEngine {
+        let key = engineCacheKey()
+        if let cachedEngine, cachedEngineKey == key { return cachedEngine }
+
+        let engine = resolveEngine()
+        cachedEngine = engine
+        cachedEngineKey = key
+        return engine
+    }
+
+    private func engineCacheKey() -> String {
+        if OpenAICloudConfig.isConfigured { return "cloud:\(OpenAICloudConfig.chatModel)" }
+        if case .downloaded(let id) = active { return "mlx:\(id):\(huggingFaceToken.isEmpty ? "-" : "t")" }
+        return "fm"
+    }
+
+    /// Resolution order: cloud (when configured) > downloaded MLX model > FM.
+    private func resolveEngine() -> InferenceEngine {
+        if OpenAICloudConfig.isConfigured {
+            return CloudInferenceEngine()
+        }
         if case .downloaded(let id) = active, let model = model(for: id), ModelStorage.isInstalled(model) {
             let mlx = MLXInferenceEngine(
                 repo: model.repo,
@@ -239,19 +268,37 @@ final class ModelCatalogManager {
         return FoundationModelsEngine()
     }
 
-    /// Generation entry point used by LocalModelRuntime.
+    /// Generation entry point used by LocalModelRuntime. When the cloud tier
+    /// fails (offline, bad key, provider outage), falls back to on-device FM
+    /// so the assistant degrades instead of dying.
     func generate(prompt: String) async throws -> String {
-        try await makeInferenceEngine().generate(prompt: prompt)
+        let engine = makeInferenceEngine()
+        do {
+            return try await engine.generate(prompt: prompt)
+        } catch where engine is CloudInferenceEngine {
+            let fallback = FoundationModelsEngine()
+            guard fallback.isAvailable else { throw InferenceEngineError.unavailable }
+            logger.warning("Cloud generation failed; falling back to FM")
+            return try await fallback.generate(prompt: prompt)
+        }
+    }
+
+    /// Streaming entry point - cumulative snapshots of the reply so far.
+    /// (No mid-stream fallback: a stream that errors surfaces to ChatStore's
+    /// existing "Notes only" fallback.)
+    func generateStream(prompt: String) -> AsyncThrowingStream<String, Error> {
+        makeInferenceEngine().generateStream(prompt: prompt)
     }
 
     var isGenerationAvailable: Bool {
         makeInferenceEngine().isAvailable
     }
 
-    /// Human-readable name of the engine that would generate right now — for the
+    /// Human-readable name of the engine that would generate right now - for the
     /// per-message "via …" indicator. (The resolved model name, or Apple FM.)
     func activeEngineLabel() -> String {
         let engine = makeInferenceEngine()
+        if engine is CloudInferenceEngine { return OpenAICloudConfig.chatModel }
         if engine is FoundationModelsEngine { return "Apple Foundation Models" }
         if case .downloaded(let id) = active, let model = model(for: id) { return model.name }
         return engine.displayName

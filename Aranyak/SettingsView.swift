@@ -4,7 +4,7 @@
 //
 //  Profile stats + the ASK-mode model switcher. Apple Foundation Models is the
 //  default; other models download on-device from Hugging Face. (Generation is
-//  wired into ASK later — this is the switcher shell.)
+//  wired into ASK later - this is the switcher shell.)
 //
 
 import SwiftUI
@@ -20,14 +20,20 @@ struct SettingsView: View {
     @Query private var conversations: [Conversation]
     @State private var chunkCount = 0
     @State private var threadCount = 0
-    @State private var userProfile: String?
-    @State private var threadDigests: [(title: String, summary: String, stage: String)] = []
+    @State private var memoryFacts: [SearchIndex.FactRecord] = []
     @State private var isRebuildingMemory = false
+    @State private var showResetMemoryConfirm = false
 
     @State private var newModelName = ""
     @State private var newModelURL = ""
     @State private var newModelGated = false
     @State private var addModelError = false
+
+    @AppStorage(WebSearchService.userDefaultsKey) private var webSearchEnabled = false
+
+    @AppStorage(OpenAICloudConfig.enabledKey) private var cloudEnabled = false
+    @AppStorage(OpenAICloudConfig.chatModelKey) private var cloudChatModel = OpenAICloudConfig.defaultChatModel
+    @State private var openAIKey = KeychainHelper.get(OpenAICloudConfig.keychainAccount) ?? ""
 
     #if DEBUG
     @State private var evalSummary: String?
@@ -41,6 +47,7 @@ struct SettingsView: View {
             List {
                 profileSection
                 memorySection
+                cloudSection
 
                 Section {
                     foundationRow
@@ -64,6 +71,14 @@ struct SettingsView: View {
 
                 addModelSection
 
+                Section {
+                    Toggle("Allow web search", isOn: $webSearchEnabled)
+                } header: {
+                    Text("Web search")
+                } footer: {
+                    Text("Off by default. When on, Aranyak may search the web for current or general facts it can't know from your journal. Only a short search query ever leaves your device — never your notes.")
+                }
+
                 #if DEBUG
                 evalSection
                 #endif
@@ -78,12 +93,10 @@ struct SettingsView: View {
             .task {
                 async let passages = noteStore.passageCount()
                 async let threads = noteStore.threadCount()
-                async let profile = noteStore.userProfile()
-                async let digests = noteStore.activeThreadDigests()
+                async let facts = noteStore.memoryFacts()
                 chunkCount = await passages
                 threadCount = await threads
-                userProfile = await profile
-                threadDigests = await digests
+                memoryFacts = await facts
             }
         }
     }
@@ -156,6 +169,34 @@ struct SettingsView: View {
 
     // MARK: - Profile
 
+    /// The cloud tier: OpenAI for answers + embeddings, FM stays for
+    /// extraction and offline fallback. Toggling re-resolves the embedder and
+    /// re-indexes (the modelID mechanism); the key edit re-indexes on submit.
+    private var cloudSection: some View {
+        Section {
+            Toggle("Use OpenAI (answers + search)", isOn: $cloudEnabled)
+                .onChange(of: cloudEnabled) {
+                    Task { await noteStore.applyEmbeddingSettingsChange() }
+                }
+            SecureField("OpenAI API key", text: $openAIKey)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onChange(of: openAIKey) {
+                    KeychainHelper.set(openAIKey.isEmpty ? nil : openAIKey, for: OpenAICloudConfig.keychainAccount)
+                }
+                .onSubmit {
+                    Task { await noteStore.applyEmbeddingSettingsChange() }
+                }
+            TextField("Model (e.g. \(OpenAICloudConfig.defaultChatModel))", text: $cloudChatModel)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        } header: {
+            Text("OpenAI cloud")
+        } footer: {
+            Text("When on: your questions (with relevant journal snippets), note text for search indexing, and voice recordings for transcription go to OpenAI using your key. Your notes database stays on this device. Tags and entities are still extracted on-device; if the network drops, answers and dictation fall back to Apple's on-device models. Toggling rebuilds the search index.")
+        }
+    }
+
     private var profileSection: some View {
         Section("Profile") {
             statRow("Entries", notes.isEmpty ? "—" : "\(notes.count)")
@@ -175,8 +216,7 @@ struct SettingsView: View {
                 Task {
                     isRebuildingMemory = true
                     await noteStore.rebuildMemoryNow()
-                    userProfile = await noteStore.userProfile()
-                    threadDigests = await noteStore.activeThreadDigests()
+                    memoryFacts = await noteStore.memoryFacts()
                     isRebuildingMemory = false
                 }
             } label: {
@@ -188,36 +228,61 @@ struct SettingsView: View {
             }
             .disabled(isRebuildingMemory || noteStore.isBuildingMemory)
 
-            if let profile = userProfile, !profile.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("What Aranyak knows about you")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text(profile)
-                        .font(.caption).foregroundStyle(.primary)
-                }
-                .padding(.vertical, 4)
-            } else {
-                Text("Profile not built yet — tap Rebuild memory now.")
+            if memoryFacts.isEmpty {
+                Text("Nothing distilled yet — write a few notes, then tap Rebuild memory now.")
                     .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(memoryFacts) { fact in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(fact.kind.uppercased())
+                            .font(.system(size: 9, weight: .bold))
+                            .tracking(0.5)
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Theme.fern))
+                        Text(fact.text)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            Haptics.warning()
+                            Task {
+                                await noteStore.forgetFact(fact.id)
+                                memoryFacts = await noteStore.memoryFacts()
+                            }
+                        } label: {
+                            Label("Forget", systemImage: "eraser")
+                        }
+                    }
+                }
             }
 
-            if !threadDigests.isEmpty {
-                ForEach(Array(threadDigests.enumerated()), id: \.offset) { _, digest in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
-                            Text(digest.title).font(.caption).fontWeight(.semibold)
-                            Spacer()
-                            Text(digest.stage).font(.caption2).foregroundStyle(.secondary)
-                        }
-                        Text(digest.summary).font(.caption2).foregroundStyle(.secondary)
+            Button(role: .destructive) {
+                showResetMemoryConfirm = true
+            } label: {
+                Text("Reset memory…")
+            }
+            .confirmationDialog(
+                "Reset everything Aranyak has learned about you? Forgotten facts are also cleared and may be re-learned.",
+                isPresented: $showResetMemoryConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Reset memory", role: .destructive) {
+                    Haptics.warning()
+                    Task {
+                        isRebuildingMemory = true
+                        await noteStore.resetMemory()
+                        memoryFacts = await noteStore.memoryFacts()
+                        isRebuildingMemory = false
                     }
-                    .padding(.vertical, 2)
                 }
             }
         } header: {
-            Text("Memory")
+            Text("What Aranyak knows about you")
         } footer: {
-            Text("Aranyak distils your journal into life-threads and a profile to give more connected answers. Rebuild refreshes this from your current notes.")
+            Text("Distilled from your journal as small facts the assistant draws on. Swipe a fact to forget it — forgotten facts never come back, even when memory rebuilds.")
         }
     }
 

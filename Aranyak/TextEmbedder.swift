@@ -3,7 +3,7 @@
 //  Aranyak
 //
 //  The embedding seam. Index and query MUST use the same embedder, so all
-//  embedding goes through this protocol — and every embedder carries a stable
+//  embedding goes through this protocol - and every embedder carries a stable
 //  `modelID`. The index records which model produced its vectors; when the
 //  active embedder's `modelID` no longer matches, the corpus is re-indexed
 //  (see NoteStore.reconcileIndex). Vectors from different models aren't
@@ -11,7 +11,7 @@
 //
 //  `embed` is async because a real embedding model (MLX bge) runs on an actor.
 //  `kind` lets retrieval-trained models (bge/e5) apply a query instruction to
-//  queries but not to documents — the asymmetry those models are trained for.
+//  queries but not to documents - the asymmetry those models are trained for.
 //
 
 import Foundation
