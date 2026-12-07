@@ -2,7 +2,7 @@
 //  AudioRecorder.swift
 //  Aranyak
 //
-//  Records the microphone to a temporary 16 kHz mono WAV file — the format
+//  Records the microphone to a temporary 16 kHz mono WAV file - the format
 //  Whisper (and Apple's recognizer) want. Batch capture: start, talk, stop,
 //  then hand the file to a SpeechEngine. No live streaming.
 //

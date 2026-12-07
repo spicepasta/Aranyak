@@ -13,7 +13,7 @@ import SwiftUI
 extension View {
     /// Dismisses the keyboard when the user taps an empty area. A plain
     /// `onTapGesture` defers to child controls, so buttons and text fields
-    /// still receive their own taps — only taps that hit nothing dismiss.
+    /// still receive their own taps - only taps that hit nothing dismiss.
     func dismissKeyboardOnTap() -> some View {
         onTapGesture {
             UIApplication.shared.sendAction(
@@ -33,40 +33,72 @@ struct HeaderBar: View {
     var body: some View {
         HStack {
             Button(action: onLeading) {
-                if mode == .tell {
-                    Circle()
-                        .fill(Color(.systemGray4))
-                        .frame(width: 38, height: 38)
-                        .overlay(
-                            Image(systemName: "person.fill")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.secondary)
-                        )
-                } else {
+                if mode == .ask {
                     Image(systemName: "line.3.horizontal")
                         .font(.system(size: 22, weight: .medium))
                         .foregroundStyle(.primary)
                         .frame(width: 38, height: 38)
+                } else {
+                    Circle()
+                        .fill(Theme.fern)
+                        .frame(width: 38, height: 38)
+                        .overlay(
+                            Image(systemName: "person.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(Color.accentColor)
+                        )
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressable)
 
             Spacer()
 
-            Text("Aranyak")
-                .font(.headline)
-                .fontWeight(.semibold)
+            HStack(spacing: 6) {
+                Image(systemName: "leaf.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.accentColor)
+                Text("Aranyak")
+                    .font(.headline)
+                    .fontWeight(.semibold)
+                    .fontDesign(.serif)
+            }
 
             Spacer()
 
             Button(action: onTrailing) {
-                Image(systemName: mode == .tell ? "line.3.horizontal.decrease.circle" : "square.and.pencil")
+                Image(systemName: trailingIcon)
                     .font(.system(size: mode == .tell ? 24 : 21))
                     .foregroundStyle(.primary)
                     .frame(width: 38, height: 38)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressable)
         }
+    }
+
+    private var trailingIcon: String {
+        switch mode {
+        case .tell: return "line.3.horizontal.decrease.circle"
+        case .grow: return "plus.circle"
+        case .ask:  return "square.and.pencil"
+        }
+    }
+}
+
+// MARK: - GROW bar (mode toggle only)
+
+/// The bottom bar in GROW mode - habits are added in-view / via the header,
+/// so this just keeps the mode toggle mounted in its usual place.
+struct GrowBar: View {
+    @Binding var mode: ComposerMode
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ModeToggle(mode: $mode)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 14)
+        .padding(.bottom, 8)
+        .background(.bar)
     }
 }
 
@@ -90,7 +122,7 @@ struct SearchBar: View {
         .padding(.vertical, 12)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Theme.surface)
         )
     }
 }
@@ -138,8 +170,10 @@ struct ComposerBar: View {
                         Image(systemName: trailingIcon)
                             .font(.system(size: 17, weight: hasText ? .semibold : .regular))
                             .foregroundStyle(.white)
+                            .contentTransition(.symbolEffect(.replace))
                     }
                 }
+                .buttonStyle(.pressable)
                 .disabled(dictation.isProcessing)
             }
             .padding(.leading, 16)
@@ -147,11 +181,11 @@ struct ComposerBar: View {
             .padding(.vertical, 6)
             .background(
                 Capsule(style: .continuous)
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(Theme.surface)
             )
             .overlay(
                 Capsule(style: .continuous)
-                    .stroke(dictation.isRecording ? Color.red.opacity(0.5) : Color(.systemGray4),
+                    .stroke(dictation.isRecording ? Color.red.opacity(0.5) : Theme.hairline,
                             lineWidth: 1)
             )
         }
@@ -184,10 +218,13 @@ struct ComposerBar: View {
 
     private func handleTrailing() {
         if dictation.isRecording {
+            Haptics.tick()
             Task { await dictation.stopAndTranscribe() }
         } else if hasText {
+            Haptics.send()
             onSend()
         } else {
+            Haptics.tick()
             Task { await dictation.start() }
         }
     }
@@ -251,7 +288,7 @@ private struct NoteAffordance: View {
                     .fill(filled ? Color.accentColor : Color.accentColor.opacity(0.12))
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable)
     }
 }
 
@@ -265,7 +302,9 @@ struct ModeToggle: View {
             ForEach(ComposerMode.allCases, id: \.self) { item in
                 let isSelected = mode == item
                 Button {
-                    withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
+                    guard mode != item else { return }
+                    Haptics.tick()
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.75)) {
                         mode = item
                     }
                 } label: {
@@ -287,7 +326,7 @@ struct ModeToggle: View {
         .padding(4)
         .background(
             Capsule(style: .continuous)
-                .fill(Color(.tertiarySystemGroupedBackground))
+                .fill(Theme.hairline)
         )
     }
 }

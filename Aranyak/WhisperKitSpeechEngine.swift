@@ -24,7 +24,7 @@ import WhisperKit
 final class WhisperKitSpeechEngine: SpeechEngine {
     static var isAvailable: Bool { true }
 
-    /// Model variant — "base" is a good accuracy/speed/size balance (~150MB).
+    /// Model variant - "base" is a good accuracy/speed/size balance (~150MB).
     /// A DeviceProfile can later pick "small"/"large-v3-turbo" on high-RAM devices.
     private let modelName: String
     private var whisperKit: WhisperKit?

@@ -13,6 +13,7 @@ import Foundation
 
 enum ComposerMode: String, CaseIterable {
     case tell = "TELL"
+    case grow = "TODAY"
     case ask = "ASK"
 }
 
@@ -31,7 +32,7 @@ enum NoteSortOrder: String, CaseIterable, Identifiable {
 enum ChatSuggestion {
     static let all = [
         "How have I been feeling lately?",
-        "What did I do last week?",
-        "What's been on my mind?"
+        "What does my week look like?",
+        "How are my habits going?"
     ]
 }

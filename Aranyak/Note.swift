@@ -2,7 +2,7 @@
 //  Note.swift
 //  Aranyak
 //
-//  The persistent journal entry (TELL mode). SwiftData @Model — the single
+//  The persistent journal entry (TELL mode). SwiftData @Model - the single
 //  source of truth for notes. Display-only values (title fallback, card
 //  preview, relative timestamp) are computed so the stored data stays clean
 //  and ready for indexing later.

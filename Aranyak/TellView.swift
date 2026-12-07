@@ -82,11 +82,12 @@ private struct NotesGrid: View {
             LazyVGrid(columns: columns, spacing: 14) {
                 ForEach(notes) { note in
                     Button {
+                        Haptics.tick()
                         onTap(note)
                     } label: {
                         NoteCard(note: note)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressableCard)
                     .contextMenu {
                         Button(role: .destructive) {
                             onDelete(note)
@@ -112,6 +113,7 @@ private struct NoteCard: View {
             Text(note.displayTitle)
                 .font(.subheadline)
                 .fontWeight(.bold)
+                .fontDesign(.serif)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
@@ -135,8 +137,13 @@ private struct NoteCard: View {
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Theme.surface)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Theme.hairline, lineWidth: 1)
+        )
+        .letterpress()
     }
 }
 

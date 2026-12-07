@@ -63,7 +63,7 @@ struct NoteEditorView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(
-                Color(.systemGroupedBackground)
+                Theme.forestFloor
                     .contentShape(Rectangle())
                     .dismissKeyboardOnTap()
             )

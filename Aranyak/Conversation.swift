@@ -21,7 +21,7 @@ final class Conversation {
 
     /// Rolling summary of the conversation, updated after every assistant reply
     /// (fire-and-forget). When present, the prompt uses this + last 1-2 raw turns
-    /// instead of the full history — keeps FM well within its 4K window.
+    /// instead of the full history - keeps FM well within its 4K window.
     var summary: String?
 
     init(

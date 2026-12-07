@@ -5,7 +5,7 @@
 //  Decides which retrieved notes are "on-topic enough" to ground an answer on.
 //
 //  The old gate was an absolute cosine floor (0.30). That's brittle with
-//  NLEmbedding, whose similarities sit in a compressed, high band — almost
+//  NLEmbedding, whose similarities sit in a compressed, high band - almost
 //  everything scores ~0.3–0.5, so a fixed cutoff either lets everything
 //  through or nothing. This gate is *relative to the corpus*: a note is
 //  relevant only if its best-chunk similarity stands out from the spread of

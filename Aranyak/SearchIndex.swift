@@ -3,7 +3,7 @@
 //  Aranyak
 //
 //  The retrieval store, backed by GRDB (SQLite). This is where note passages
-//  and their embeddings now live — migrated OUT of SwiftData so the vector
+//  and their embeddings now live - migrated OUT of SwiftData so the vector
 //  math and keyword search run off the SwiftData main context, and so FTS5
 //  (which SwiftData can't express) gives us real BM25 keyword ranking.
 //
@@ -18,6 +18,7 @@
 import Foundation
 import GRDB
 import NaturalLanguage
+import os
 
 /// One indexed passage: which note it belongs to, its order, text, and vector.
 struct IndexedChunk: Sendable {
@@ -29,6 +30,16 @@ struct IndexedChunk: Sendable {
 
 final class SearchIndex: Sendable {
     private let dbQueue: DatabaseQueue
+
+    /// In-memory cache of every indexed chunk, guarded by a lock (the class
+    /// stays Sendable). Decoding all embeddings from SQLite on EVERY query
+    /// was pure repeated work - notes rarely change mid-conversation. nil =
+    /// cold; chunk-mutating writes invalidate; the next allChunks() re-reads.
+    private let chunkCache = OSAllocatedUnfairLock<[IndexedChunk]?>(initialState: nil)
+
+    private func invalidateChunkCache() {
+        chunkCache.withLock { $0 = nil }
+    }
 
     /// Opens (creating if needed) the index database at `url` and runs migrations.
     init(url: URL) throws {
@@ -100,8 +111,8 @@ final class SearchIndex: Sendable {
                 """)
         }
         migrator.registerMigration("v2-index-meta") { db in
-            // Key/value store for index-level metadata — notably the embedding
-            // model that produced the current vectors (Step 0 stamp).
+            // Key/value store for index-level metadata - notably the embedding
+            // model that produced the current vectors.
             try db.execute(sql: """
                 CREATE TABLE index_meta (
                     key TEXT PRIMARY KEY,
@@ -116,7 +127,7 @@ final class SearchIndex: Sendable {
 
             // Extracted entities. Identity is (name, type, descriptor) compared
             // case-insensitively, so "Dave (cousin)" and "Dave (from school)"
-            // are distinct rows — the disambiguation requirement.
+            // are distinct rows - the disambiguation requirement.
             try db.execute(sql: """
                 CREATE TABLE entity (
                     id INTEGER PRIMARY KEY,
@@ -167,7 +178,7 @@ final class SearchIndex: Sendable {
             // incremental normalized mean of member note vectors). `note_thread`
             // links notes to their threads (many-to-many, so a note can belong
             // to two related threads). `dirty` flags threads whose LLM summary
-            // needs updating — the summarizer pass (Phase B) reads this.
+            // needs updating - the summarizer pass (Phase B) reads this.
             try db.execute(sql: """
                 CREATE TABLE thread (
                     id TEXT PRIMARY KEY,
@@ -189,6 +200,28 @@ final class SearchIndex: Sendable {
                 );
                 """)
             try db.execute(sql: "CREATE INDEX idx_note_thread_thread ON note_thread(thread_id);")
+        }
+        migrator.registerMigration("v7-memory-facts") { db in
+            // Atomic memory facts (memory v2). One short second-person fact per
+            // row, individually retrievable, deduped, and forgettable.
+            // `suppressed = 1` rows are tombstones: hidden from every read AND
+            // they block near-duplicate re-entry forever (the embedding stays
+            // so the upsert gate can match rewordings).
+            try db.execute(sql: """
+                CREATE TABLE memory_fact (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    source_id TEXT,
+                    embedding BLOB,
+                    confidence REAL NOT NULL DEFAULT 0.8,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    suppressed INTEGER NOT NULL DEFAULT 0
+                );
+                """)
+            try db.execute(sql: "CREATE INDEX idx_memory_fact_source ON memory_fact(source, source_id);")
         }
         return migrator
     }
@@ -218,8 +251,9 @@ final class SearchIndex: Sendable {
 
     /// The current memory scheme version. Bump this whenever the thread
     /// clustering algorithm or schema changes in a way that requires old notes
-    /// to be re-threaded from scratch.
-    static let currentMemorySchemeVersion = 1
+    /// to be re-threaded from scratch. (2 = memory v2: atomic facts replace
+    /// the profile paragraph + thread digests.)
+    static let currentMemorySchemeVersion = 2
 
     func storedEmbeddingModelID() async throws -> String? {
         try await dbQueue.read { db in
@@ -260,13 +294,14 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// Drops every passage — used before a full re-index when the embedding
+    /// Drops every passage - used before a full re-index when the embedding
     /// model changes (old vectors aren't comparable to new ones). Entities and
     /// links are independent of the embedding model, so they're left intact.
     func removeAllChunks() async throws {
         try await dbQueue.write { db in
             try db.execute(sql: "DELETE FROM chunk")
         }
+        invalidateChunkCache()
     }
 
     // MARK: - Extraction results (entities, chunk types)
@@ -328,7 +363,7 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// Note IDs linked to an entity whose name matches (case-insensitive) — the
+    /// Note IDs linked to an entity whose name matches (case-insensitive) - the
     /// hook a retrieval pre-filter will use (query mentions "coffee" → these notes).
     func noteIDs(forEntityName name: String) async throws -> Set<UUID> {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -359,6 +394,7 @@ final class SearchIndex: Sendable {
                 )
             }
         }
+        invalidateChunkCache()
     }
 
     func deleteChunks(noteID: UUID) async throws {
@@ -368,11 +404,12 @@ final class SearchIndex: Sendable {
             try db.execute(sql: "DELETE FROM note_entity WHERE note_id = ?", arguments: [key])
             try db.execute(sql: "DELETE FROM note_enrichment WHERE note_id = ?", arguments: [key])
         }
+        invalidateChunkCache()
     }
 
     // MARK: - Reads
 
-    /// Note IDs that already have at least one indexed chunk — used by the
+    /// Note IDs that already have at least one indexed chunk - used by the
     /// launch backfill to find notes that still need indexing.
     func indexedNoteIDs() async throws -> Set<UUID> {
         try await dbQueue.read { db in
@@ -387,11 +424,12 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// All chunks, for in-memory vector ranking + snippet selection. One read
-    /// per query; fine for a personal corpus. Past ~10k vectors this is where
-    /// an ANN index (sqlite-vec) slots in — same database.
+    /// All chunks, for in-memory vector ranking + snippet selection. Served
+    /// from the chunk cache between writes; cold reads hit SQLite once. Past
+    /// ~10k vectors this is where an ANN index (sqlite-vec) slots in.
     func allChunks() async throws -> [IndexedChunk] {
-        try await dbQueue.read { db in
+        if let cached = chunkCache.withLock({ $0 }) { return cached }
+        let chunks: [IndexedChunk] = try await dbQueue.read { db in
             let rows = try Row.fetchAll(db, sql: "SELECT note_id, ord, text, embedding FROM chunk")
             return rows.compactMap { row in
                 guard let id = UUID(uuidString: row["note_id"]) else { return nil }
@@ -399,6 +437,8 @@ final class SearchIndex: Sendable {
                 return IndexedChunk(noteID: id, order: row["ord"], text: row["text"], embedding: Self.decode(data))
             }
         }
+        chunkCache.withLock { $0 = chunks }
+        return chunks
     }
 
     /// FTS5 keyword ranking: note IDs best-first by bm25 (lower = better),
@@ -537,7 +577,7 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// Clears tag embeddings — called when the embedding model changes, since
+    /// Clears tag embeddings - called when the embedding model changes, since
     /// vectors from different models aren't comparable. They recompute on next use.
     func clearTagEmbeddings() async throws {
         try await dbQueue.write { db in
@@ -653,7 +693,7 @@ final class SearchIndex: Sendable {
                     linked.append(sid)
                 }
             } else {
-                // No close enough thread — start a new one.
+                // No close enough thread - start a new one.
                 let tid = UUID().uuidString
                 try db.execute(
                     sql: "INSERT INTO thread (id, title, centroid, member_count, dirty, created_at, updated_at) VALUES (?, ?, ?, 1, 1, ?, ?)",
@@ -706,7 +746,7 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// Wipes all thread data — called when the memory scheme version changes
+    /// Wipes all thread data - called when the memory scheme version changes
     /// so notes are re-clustered from scratch with the new algorithm.
     func removeAllThreads() async throws {
         try await dbQueue.write { db in
@@ -763,7 +803,7 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// Threads that already have a summary — used to build the user profile and
+    /// Threads that already have a summary - used to build the user profile and
     /// to populate the prompt memory block.
     func threadsWithSummaries(limit: Int) async throws -> [ThreadRecord] {
         try await dbQueue.read { db in
@@ -798,7 +838,7 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// Thread IDs for a single note — used by the post-save fire-and-forget
+    /// Thread IDs for a single note - used by the post-save fire-and-forget
     /// summarizer to know which threads to re-summarize after a note is enriched.
     func threadIDs(forNote noteID: UUID) async throws -> [UUID] {
         try await dbQueue.read { db in
@@ -862,7 +902,32 @@ final class SearchIndex: Sendable {
         }
     }
 
-    /// Most-mentioned entities of the given types — used to seed the profile
+    // Throttle stamp for the global fact pass (memory v2).
+    private static let globalFactsBuiltAtKey = "global_facts_built_at"
+
+    func globalFactsBuiltAt() async throws -> Date? {
+        let raw = try await dbQueue.read { db in
+            try String.fetchOne(
+                db,
+                sql: "SELECT value FROM index_meta WHERE key = ?",
+                arguments: [Self.globalFactsBuiltAtKey]
+            )
+        }
+        guard let raw, let epoch = TimeInterval(raw) else { return nil }
+        return Date(timeIntervalSince1970: epoch)
+    }
+
+    func setGlobalFactsBuiltAt() async throws {
+        let now = String(Date().timeIntervalSince1970)
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                arguments: [Self.globalFactsBuiltAtKey, now]
+            )
+        }
+    }
+
+    /// Most-mentioned entities of the given types - used to seed the profile
     /// with key people and places from the corpus.
     func topEntities(types: [String], limit: Int) async throws -> [(name: String, type: String, count: Int)] {
         guard !types.isEmpty else { return [] }
@@ -878,6 +943,225 @@ final class SearchIndex: Sendable {
                 LIMIT ?
                 """, arguments: StatementArguments(types + [limit]))
             return rows.map { (name: $0["name"], type: $0["type"], count: $0["mention_count"]) }
+        }
+    }
+
+    // MARK: - Memory facts (memory v2)
+
+    /// One atomic memory fact. `embedding` is nil when the embedder failed at
+    /// write time - such facts surface only via the identity core, never by
+    /// vector match.
+    struct FactRecord: Sendable, Identifiable {
+        let id: UUID
+        let text: String
+        let kind: String
+        let source: String
+        let sourceID: UUID?
+        let embedding: [Float]?
+        let updatedAt: Date
+    }
+
+    /// Kinds that never decay and always ride in the identity core.
+    static let identityCoreKinds = ["identity", "preference"]
+    /// Gate thresholds: a candidate this close to a tombstone is dropped; this
+    /// close to a live fact updates it in place instead of inserting.
+    static let factTombstoneThreshold: Float = 0.85
+    static let factDedupThreshold: Float = 0.88
+    static let maxLiveFacts = 200
+
+    /// One candidate fact for the upsert gate.
+    struct FactCandidate: Sendable {
+        let text: String
+        let kind: String
+        let source: String       // "thread" | "global" | "declared"
+        let sourceID: UUID?      // owning thread when source == "thread"
+    }
+
+    /// The upsert gate (one transaction). Per candidate, in order:
+    ///  1. tombstone match  → drop (forgets win forever)
+    ///  2. live dedup match → update that row in place (stable id)
+    ///  3. insert
+    /// Then, for each thread that contributed candidates, live facts of that
+    /// thread NOT matched/inserted this round are deleted - a thread owns its
+    /// facts and re-synthesis replaces them. Finally the live-cap evicts the
+    /// oldest non-identity facts.
+    func upsertFacts(_ candidates: [FactCandidate], embeddings: [[Float]?]) async throws {
+        guard !candidates.isEmpty else { return }
+        try await dbQueue.write { db in
+            struct Existing {
+                let id: String
+                let suppressed: Bool
+                let embedding: [Float]?
+            }
+            let rows = try Row.fetchAll(db, sql: "SELECT id, suppressed, embedding FROM memory_fact")
+            let existing = rows.map { row -> Existing in
+                let data: Data? = row["embedding"]
+                return Existing(id: row["id"], suppressed: (row["suppressed"] as Int) == 1, embedding: data.map { Self.decode($0) })
+            }
+
+            let now = Date().timeIntervalSince1970
+            var touchedIDs: Set<String> = []
+            var threadIDs: Set<String> = []
+
+            for (index, candidate) in candidates.enumerated() {
+                let text = candidate.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                if candidate.source == "thread", let tid = candidate.sourceID { threadIDs.insert(tid.uuidString) }
+
+                let vector = index < embeddings.count ? embeddings[index] : nil
+
+                var bestLive: (id: String, score: Float)?
+                var hitTombstone = false
+                if let vector {
+                    for row in existing {
+                        guard let other = row.embedding else { continue }
+                        let score = VectorMath.dot(vector, other)
+                        if row.suppressed {
+                            if score >= Self.factTombstoneThreshold { hitTombstone = true; break }
+                        } else if score >= Self.factDedupThreshold {
+                            if bestLive == nil || score > bestLive!.score { bestLive = (row.id, score) }
+                        }
+                    }
+                }
+                if hitTombstone { continue }
+
+                if let hit = bestLive {
+                    try db.execute(
+                        sql: "UPDATE memory_fact SET text = ?, kind = ?, source = ?, source_id = ?, updated_at = ? WHERE id = ?",
+                        arguments: [text, candidate.kind, candidate.source, candidate.sourceID?.uuidString, now, hit.id]
+                    )
+                    touchedIDs.insert(hit.id)
+                } else {
+                    let id = UUID().uuidString
+                    try db.execute(
+                        sql: """
+                        INSERT INTO memory_fact (id, text, kind, source, source_id, embedding, confidence, created_at, updated_at, suppressed)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        arguments: [id, text, candidate.kind, candidate.source, candidate.sourceID?.uuidString,
+                                    vector.map { Self.encode($0) }, candidate.source == "declared" ? 1.0 : 0.8, now, now]
+                    )
+                    touchedIDs.insert(id)
+                }
+            }
+
+            // Thread ownership: re-synthesis replaces a thread's unmatched facts.
+            for threadID in threadIDs {
+                let placeholders = touchedIDs.map { _ in "?" }.joined(separator: ", ")
+                let sql = touchedIDs.isEmpty
+                    ? "DELETE FROM memory_fact WHERE source = 'thread' AND source_id = ? AND suppressed = 0"
+                    : "DELETE FROM memory_fact WHERE source = 'thread' AND source_id = ? AND suppressed = 0 AND id NOT IN (\(placeholders))"
+                try db.execute(sql: sql, arguments: StatementArguments([threadID] + Array(touchedIDs)))
+            }
+
+            // Live cap: evict oldest non-identity facts beyond the ceiling.
+            let liveCount = try Int.fetchOne(db, sql: "SELECT count(*) FROM memory_fact WHERE suppressed = 0") ?? 0
+            if liveCount > Self.maxLiveFacts {
+                let kindPlaceholders = Self.identityCoreKinds.map { _ in "?" }.joined(separator: ", ")
+                try db.execute(sql: """
+                    DELETE FROM memory_fact WHERE id IN (
+                        SELECT id FROM memory_fact
+                        WHERE suppressed = 0 AND kind NOT IN (\(kindPlaceholders)) AND source <> 'declared'
+                        ORDER BY updated_at ASC
+                        LIMIT ?
+                    )
+                    """, arguments: StatementArguments(Self.identityCoreKinds + [liveCount - Self.maxLiveFacts]))
+            }
+        }
+    }
+
+    /// The prompt's memory: the identity core (always on) + top-K facts by
+    /// vector match against the query. Pure read - nothing here touches a model.
+    func relevantFacts(queryVector: [Float]?, k: Int) async throws -> [FactRecord] {
+        let all = try await liveFacts(limit: Self.maxLiveFacts)
+
+        let corePlaceholder = Set(Self.identityCoreKinds)
+        let core = all
+            .filter { corePlaceholder.contains($0.kind) }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .prefix(5)
+
+        guard let queryVector else {
+            let recent = all.filter { fact in !core.contains(where: { $0.id == fact.id }) }
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(k)
+            return Array(core) + Array(recent)
+        }
+
+        let matched = all
+            .filter { fact in !core.contains(where: { $0.id == fact.id }) }
+            .compactMap { fact -> (FactRecord, Float)? in
+                guard let embedding = fact.embedding else { return nil }
+                return (fact, VectorMath.dot(queryVector, embedding))
+            }
+            .sorted { $0.1 > $1.1 }
+            .prefix(k)
+            .map(\.0)
+
+        return Array(core) + matched
+    }
+
+    /// All live facts, newest first - the Settings "What Aranyak knows" list.
+    func liveFacts(limit: Int) async throws -> [FactRecord] {
+        try await dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT id, text, kind, source, source_id, embedding, updated_at
+                FROM memory_fact WHERE suppressed = 0
+                ORDER BY updated_at DESC LIMIT ?
+                """, arguments: [limit])
+            return rows.compactMap { row -> FactRecord? in
+                guard let id = UUID(uuidString: row["id"]) else { return nil }
+                let data: Data? = row["embedding"]
+                let sourceID: String? = row["source_id"]
+                return FactRecord(
+                    id: id, text: row["text"], kind: row["kind"], source: row["source"],
+                    sourceID: sourceID.flatMap(UUID.init(uuidString:)),
+                    embedding: data.map { Self.decode($0) },
+                    updatedAt: Date(timeIntervalSince1970: row["updated_at"])
+                )
+            }
+        }
+    }
+
+    func liveFactCount() async throws -> Int {
+        try await dbQueue.read { db in
+            try Int.fetchOne(db, sql: "SELECT count(*) FROM memory_fact WHERE suppressed = 0") ?? 0
+        }
+    }
+
+    /// "Forget this": tombstones the fact. It disappears from every read and
+    /// its embedding blocks near-duplicate re-entry forever.
+    func suppressFact(id: UUID) async throws {
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "UPDATE memory_fact SET suppressed = 1, updated_at = ? WHERE id = ?",
+                arguments: [Date().timeIntervalSince1970, id.uuidString]
+            )
+        }
+    }
+
+    /// Scheme rederive: drop live facts, KEEP tombstones - forgets survive.
+    func clearLiveFacts() async throws {
+        try await dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM memory_fact WHERE suppressed = 0")
+        }
+    }
+
+    /// Full destructive reset (Settings "Reset memory"): tombstones included.
+    func wipeAllFacts() async throws {
+        try await dbQueue.write { db in
+            try db.execute(sql: "DELETE FROM memory_fact")
+        }
+    }
+
+    /// Clears a thread's dirty flag after its facts were synthesized (the
+    /// digest write is gone in memory v2; this is the replacement).
+    func markThreadClean(threadID: UUID) async throws {
+        try await dbQueue.write { db in
+            try db.execute(
+                sql: "UPDATE thread SET dirty = 0, updated_at = ? WHERE id = ?",
+                arguments: [Date().timeIntervalSince1970, threadID.uuidString]
+            )
         }
     }
 
@@ -915,7 +1199,7 @@ final class SearchIndex: Sendable {
 
     /// Turns a free-text query into a safe FTS5 MATCH expression: word tokens,
     /// each quoted (so punctuation can't inject FTS operators), OR-joined for
-    /// recall — vector similarity + RRF re-rank for precision afterwards.
+    /// recall - vector similarity + RRF re-rank for precision afterwards.
     private static func ftsQuery(_ query: String) -> String? {
         let lowered = query.lowercased()
         let tokenizer = NLTokenizer(unit: .word)

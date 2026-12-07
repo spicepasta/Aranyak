@@ -5,7 +5,7 @@
 //  Builds the prompt for ASK: recent conversation history (so follow-ups keep
 //  their referents), the retrieved notes numbered for citation, and the
 //  question. The model is told to answer ONLY from the notes and to never
-//  invent personal facts — the two changes that curb confabulation. Snippets
+//  invent personal facts - the two changes that curb confabulation. Snippets
 //  and history are capped so the whole prompt stays well within FM's 4K window.
 //
 
@@ -21,9 +21,13 @@ enum GroundedPrompt {
     static let maxHistoryTurns = 6
     static let historyCharacterLimit = 220
     static let summaryCharacterLimit = 600
-    static let profileCharacterLimit = 700
-    static let threadSummaryCharacterLimit = 200
-    static let maxThreadLines = 6
+    static let maxFactLines = 12
+    static let factCharacterLimit = 140
+    static let maxHabitLines = 8
+    static let maxEventLines = 8
+    static let maxTaskLines = 10
+    static let maxHealthReportLines = 8
+    static let maxWebLines = 4
 
     /// One prior turn of the conversation, as a plain value (no SwiftData).
     struct Turn: Sendable {
@@ -31,28 +35,24 @@ enum GroundedPrompt {
         let text: String
     }
 
-    /// One life-thread line for the memory block in the prompt.
-    struct ThreadLine: Sendable {
-        let title: String
-        let summary: String
-        let stage: String
-    }
-
     /// - Parameter synthesize: when true (broad/overview questions), the model
     ///   is told to weave together MANY notes for wide coverage rather than
     ///   answering from one.
     /// - Parameter summary: rolling conversation summary. When present, only
     ///   the last 1-2 raw turns are included to keep the prompt tight.
-    /// - Parameter profile: distilled user profile from the memory index.
-    /// - Parameter threads: relevant life-thread summaries for context.
+    /// - Parameter facts: memory facts (identity core + query-matched).
     static func build(
         question: String,
         passages: [RetrievedPassage],
         history: [Turn] = [],
         synthesize: Bool = false,
         summary: String? = nil,
-        profile: String? = nil,
-        threads: [ThreadLine] = []
+        facts: [String] = [],
+        habits: [String] = [],
+        events: [String] = [],
+        tasks: [String] = [],
+        healthReports: [String] = [],
+        web: [String] = []
     ) -> String {
         var lines: [String] = [persona, ""]
         lines.append("Today is \(Self.dateString(Date())).")
@@ -70,7 +70,8 @@ enum GroundedPrompt {
         lines.append("Answer the new question directly; don't repeat what you already said earlier in the conversation.")
         lines.append("")
 
-        appendMemory(profile: profile, threads: threads, to: &lines)
+        appendMemory(facts: facts, habits: habits, events: events, tasks: tasks, healthReports: healthReports, to: &lines)
+        appendWeb(web, to: &lines)
         appendHistory(history, summary: summary, to: &lines)
         lines.append("Notes:")
         for (index, passage) in passages.enumerated() {
@@ -87,8 +88,12 @@ enum GroundedPrompt {
         question: String,
         history: [Turn] = [],
         summary: String? = nil,
-        profile: String? = nil,
-        threads: [ThreadLine] = []
+        facts: [String] = [],
+        habits: [String] = [],
+        events: [String] = [],
+        tasks: [String] = [],
+        healthReports: [String] = [],
+        web: [String] = []
     ) -> String {
         var lines: [String] = [
             persona,
@@ -98,10 +103,22 @@ enum GroundedPrompt {
             "The user's journal doesn't have notes relevant to this. Don't invent personal facts about them. If it's a general question, answer it naturally and briefly; otherwise let them know — warmly — that you don't have anything in their journal about it yet, and stay engaged.",
             ""
         ]
-        appendMemory(profile: profile, threads: threads, to: &lines)
+        appendMemory(facts: facts, habits: habits, events: events, tasks: tasks, healthReports: healthReports, to: &lines)
+        appendWeb(web, to: &lines)
         appendHistory(history, summary: summary, to: &lines)
         lines.append("Question: \(question)")
         return lines.joined(separator: "\n")
+    }
+
+    /// Web results are uncited background like the memory block - the model
+    /// names the site in prose when it leans on one; [n] stays notes-only.
+    private static func appendWeb(_ web: [String], to lines: inout [String]) {
+        guard !web.isEmpty else { return }
+        lines.append("Fresh web results (for current or general facts; mention the site naturally when you rely on one — these are NOT citable notes):")
+        for line in web.prefix(maxWebLines) {
+            lines.append("- \(line)")
+        }
+        lines.append("")
     }
 
     // MARK: - Private
@@ -122,30 +139,68 @@ enum GroundedPrompt {
     CRITICAL: the notes are the USER's journal, written by them in the first person. When a note says "I…", that "I" is the USER, not you. Never claim the user's experiences, feelings, plans, or thoughts as your own. Speak about the user's life in the second person — "you felt off", "you're heading to Lucknow", "you've been thinking about attention" — and use "I" only for yourself, the companion (e.g. "I noticed in your notes that…").
 
     Be warm, natural, and concise — a trusted friend, never clinical. Reply with just your message — no preamble, labels, or restating the question.
+
+    Never announce your machinery: don't say "based on your notes", "according to the context", or "the information provided" — you simply KNOW the user, the way a close friend does. Weave what you know in naturally.
     """
 
-    /// Emits the memory block (profile + thread summaries) before notes.
-    /// These are uncited background context — the model is told to use them
-    /// for understanding, not as citation sources.
-    private static func appendMemory(profile: String?, threads: [ThreadLine], to lines: inout [String]) {
-        let hasProfile = profile.map { !$0.isEmpty } ?? false
-        let hasThreads = !threads.isEmpty
+    /// Emits the memory block (facts + today's habits + upcoming calendar
+    /// events) before notes. These are uncited background context - the model
+    /// is told to use them for understanding and to pick only what's
+    /// relevant, not as citation sources.
+    private static func appendMemory(
+        facts: [String],
+        habits: [String] = [],
+        events: [String] = [],
+        tasks: [String] = [],
+        healthReports: [String] = [],
+        to lines: inout [String]
+    ) {
+        let hasFacts = !facts.isEmpty
+        let hasHabits = !habits.isEmpty
+        let hasEvents = !events.isEmpty
+        let hasTasks = !tasks.isEmpty
+        let hasHealth = !healthReports.isEmpty
 
-        guard hasProfile || hasThreads else { return }
+        guard hasFacts || hasHabits || hasEvents || hasTasks || hasHealth else { return }
 
-        lines.append("Use the profile and threads below as background to understand the user and connect related parts of their life; cite only the numbered notes.")
+        lines.append("Use the background below (what you know about the user, their habits, their calendar) to understand them and connect related parts of their life. Draw on only the pieces relevant to THIS question; cite only the numbered notes.")
 
-        if hasProfile, let profile {
-            lines.append("What you know about the user (from their journal):")
-            lines.append(String(profile.prefix(profileCharacterLimit)))
+        if hasFacts {
+            lines.append("What you know about the user:")
+            for fact in facts.prefix(maxFactLines) {
+                lines.append("- \(String(fact.prefix(factCharacterLimit)))")
+            }
             lines.append("")
         }
 
-        if hasThreads {
-            lines.append("Ongoing threads in their life:")
-            for thread in threads.prefix(maxThreadLines) {
-                let summary = String(thread.summary.prefix(threadSummaryCharacterLimit))
-                lines.append("- \(thread.title) (\(thread.stage)): \(summary)")
+        if hasHabits {
+            lines.append("Their habit tracker today:")
+            for habit in habits.prefix(maxHabitLines) {
+                lines.append("- \(habit)")
+            }
+            lines.append("")
+        }
+
+        if hasEvents {
+            lines.append("Their upcoming calendar:")
+            for event in events.prefix(maxEventLines) {
+                lines.append("- \(event)")
+            }
+            lines.append("")
+        }
+
+        if hasTasks {
+            lines.append("Their open tasks:")
+            for task in tasks.prefix(maxTaskLines) {
+                lines.append("- \(task)")
+            }
+            lines.append("")
+        }
+
+        if hasHealth {
+            lines.append("Medical reports they have on file (you have NOT seen their contents — only these labels). If one could genuinely inform this answer, ASK the user whether you should look at it, naming it exactly; never assume what's in it:")
+            for report in healthReports.prefix(maxHealthReportLines) {
+                lines.append("- \(report)")
             }
             lines.append("")
         }

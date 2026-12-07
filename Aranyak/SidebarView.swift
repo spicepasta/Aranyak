@@ -41,7 +41,7 @@ struct SidebarView: View {
                 .padding(.vertical, 12)
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(.secondarySystemGroupedBackground))
+                        .fill(Theme.surface)
                 )
             }
             .buttonStyle(.plain)
@@ -57,7 +57,7 @@ struct SidebarView: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background(Theme.forestFloor.ignoresSafeArea())
     }
 
     private var conversationList: some View {

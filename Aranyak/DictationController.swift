@@ -42,8 +42,12 @@ final class DictationController {
         self.cleanup = cleanup
     }
 
+    /// Accuracy order: OpenAI (when the cloud tier is on) > WhisperKit (when
+    /// linked) > Apple's recognizer. Resolved per controller, so flipping the
+    /// cloud toggle applies to the next dictation.
     private static func makeDefaultEngine() -> SpeechEngine {
-        WhisperKitSpeechEngine.isAvailable ? WhisperKitSpeechEngine() : AppleBatchSpeechEngine()
+        if OpenAISpeechEngine.isAvailable { return OpenAISpeechEngine() }
+        return WhisperKitSpeechEngine.isAvailable ? WhisperKitSpeechEngine() : AppleBatchSpeechEngine()
     }
 
     // MARK: - Derived

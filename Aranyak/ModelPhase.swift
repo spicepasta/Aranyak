@@ -5,7 +5,7 @@
 //  The vocabulary for the local-model state machine. iOS RAM can't hold the
 //  transcription, embedding, and generation models at once, so the runtime
 //  moves between these phases, loading one heavy tenant at a time. `swapping`
-//  is the brief transition where one model is unloaded and another loaded —
+//  is the brief transition where one model is unloaded and another loaded  - 
 //  the UI surfaces it as "waking the model". See LocalModelRuntime.
 //
 

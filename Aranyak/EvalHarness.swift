@@ -8,7 +8,7 @@
 //  from the grounding gate. Runnable from Settings in DEBUG.
 //
 //  The cases below target the seeded starter notes; replace them with a real
-//  labelled (query, expected-source) set as the corpus grows (ROADMAP).
+//  labelled (query, expected-source) set as the corpus grows.
 //
 
 import Foundation

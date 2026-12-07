@@ -8,11 +8,11 @@
 //  per passage.
 //
 //  Primary path is Foundation Models *guided generation* (@Generable), which
-//  guarantees valid structured output — better suited to extraction than free
+//  guarantees valid structured output - better suited to extraction than free
 //  text, and it leaves the heavier Gemma engine free for answering. When FM
 //  isn't available (e.g. the simulator, or an ineligible device), it falls back
 //  to NLTagger named-entity recognition: person/place/organization names only,
-//  no descriptor, no mood/tags — better than nothing, fully offline.
+//  no descriptor, no mood/tags - better than nothing, fully offline.
 //
 
 import Foundation

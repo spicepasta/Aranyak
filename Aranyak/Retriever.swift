@@ -27,17 +27,16 @@ struct RetrievedPassage: Identifiable {
     let note: Note
     let snippet: String
     let score: Double
-    /// Cosine similarity of the best chunk to the query — used (relative to the
+    /// Cosine similarity of the best chunk to the query - used (relative to the
     /// corpus) to gate which notes are worth grounding on.
     let similarity: Float
     var id: UUID { note.id }
 }
 
-/// Profile + thread digests fetched from the memory index for a given query.
-/// Passed through to GroundedPrompt as uncited background context.
+/// Memory facts fetched from the index for a given query (identity core +
+/// query-matched). Passed through to GroundedPrompt as uncited background.
 struct MemoryContext: Sendable {
-    let profile: String?
-    let threads: [GroundedPrompt.ThreadLine]
+    let facts: [String]
 }
 
 @MainActor
@@ -53,28 +52,18 @@ final class Retriever {
         self.searchIndex = searchIndex
     }
 
-    /// Fetches the memory context for a reply: the user profile + relevant threads.
-    /// Broad queries get the top threads by member count; focused queries get the
-    /// threads the retrieved notes belong to (falling back to top threads if none).
-    func memoryContext(forNotes noteIDs: [UUID], broad: Bool) async -> MemoryContext {
-        let profile = (try? await searchIndex.storedUserProfile()) ?? nil
+    /// The single reply-path entry point: embeds the query ONCE, runs hybrid
+    /// retrieval with that vector, and reads the relevant memory facts with the
+    /// SAME vector - the memory layer costs zero extra model calls per reply.
+    func retrieveWithMemory(_ query: String, scope: QueryScope) async -> (passages: [RetrievedPassage], memory: MemoryContext) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let queryVector = trimmed.isEmpty ? nil : await runtime.embed(trimmed, kind: .query)
 
-        let threadRecords: [SearchIndex.ThreadRecord]
-        if broad {
-            threadRecords = (try? await searchIndex.threadsWithSummaries(limit: GroundedPrompt.maxThreadLines)) ?? []
-        } else {
-            let focused = (try? await searchIndex.threadsForNotes(noteIDs: noteIDs)) ?? []
-            threadRecords = focused.isEmpty
-                ? ((try? await searchIndex.threadsWithSummaries(limit: 3)) ?? [])
-                : focused
-        }
+        let passages = await retrieve(query, scope: scope, queryVector: queryVector)
 
-        let threads = threadRecords.compactMap { t -> GroundedPrompt.ThreadLine? in
-            guard let summary = t.summary, !summary.isEmpty else { return nil }
-            return GroundedPrompt.ThreadLine(title: t.title, summary: summary, stage: t.stage ?? "")
-        }
-
-        return MemoryContext(profile: profile, threads: threads)
+        let matchK = scope == .broad ? 8 : 6
+        let facts = (try? await searchIndex.relevantFacts(queryVector: queryVector, k: matchK)) ?? []
+        return (passages, MemoryContext(facts: facts.map(\.text)))
     }
 
     /// Convenience for the ASK harness / eval: titles of the most relevant notes.
@@ -93,14 +82,14 @@ final class Retriever {
     ///   specific question grounds only on the few on-topic notes (and unrelated
     ///   notes cited earlier in the conversation don't leak back in).
     /// - `.broad`: one passage from every note (up to `maxBroadNotes`), NOT
-    ///   gated, with shorter snippets — wide coverage so the model can
+    ///   gated, with shorter snippets - wide coverage so the model can
     ///   synthesize across the whole journal. An empty result (in either scope)
-    ///   means nothing was retrievable — the caller answers generally.
-    func retrieve(_ query: String, scope: QueryScope) async -> [RetrievedPassage] {
+    ///   means nothing was retrievable - the caller answers generally.
+    func retrieve(_ query: String, scope: QueryScope, queryVector: [Float]? = nil) async -> [RetrievedPassage] {
         switch scope {
         case .focused:
             let (results, corpusSimilarities) = await rank(
-                query: query, limit: GroundedPrompt.maxPassages,
+                query: query, queryVector: queryVector, limit: GroundedPrompt.maxPassages,
                 snippetLimit: GroundedPrompt.snippetCharacterLimit
             )
             let threshold = RelevanceGate.threshold(forSimilarities: corpusSimilarities)
@@ -115,7 +104,7 @@ final class Retriever {
 
         case .broad:
             let (results, _) = await rank(
-                query: query, limit: GroundedPrompt.maxBroadNotes,
+                query: query, queryVector: queryVector, limit: GroundedPrompt.maxBroadNotes,
                 snippetLimit: GroundedPrompt.broadSnippetCharacterLimit
             )
             return results.map {
@@ -140,11 +129,16 @@ final class Retriever {
 
     /// Returns the fused, ordered results plus every candidate note's best
     /// similarity (the corpus distribution the relevance gate needs).
-    private func rank(query: String, limit: Int, snippetLimit: Int = GroundedPrompt.snippetCharacterLimit) async -> (results: [Ranked], corpusSimilarities: [Float]) {
+    /// `queryVector` may be precomputed (reply path embeds once and shares it
+    /// with the fact lookup); when nil, embeds here.
+    private func rank(query: String, queryVector precomputed: [Float]? = nil, limit: Int, snippetLimit: Int = GroundedPrompt.snippetCharacterLimit) async -> (results: [Ranked], corpusSimilarities: [Float]) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ([], []) }
 
-        let queryVector = await runtime.embed(trimmed, kind: .query)
+        var queryVector = precomputed
+        if queryVector == nil {
+            queryVector = await runtime.embed(trimmed, kind: .query)
+        }
         let chunks = (try? await searchIndex.allChunks()) ?? []
         guard !chunks.isEmpty else { return ([], []) }
 

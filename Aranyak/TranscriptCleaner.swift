@@ -4,7 +4,7 @@
 //
 //  Optional formatting pass over a raw dictation transcript using Apple
 //  Foundation Models: strips fillers (um/uh), false starts, and "scratch that"
-//  self-corrections, and fixes punctuation — without changing the user's words
+//  self-corrections, and fixes punctuation - without changing the user's words
 //  or meaning. Best-effort: returns the raw text unchanged when FM is
 //  unavailable or anything fails.
 //
@@ -49,7 +49,7 @@ enum TranscriptCleaner {
             let cleaned = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
             // Cleanup should only lightly shrink the text (removing fillers). If the
             // output grew much (the model answered/expanded) OR shrank a lot (it
-            // summarized/truncated — e.g. returned only the last sentence), distrust
+            // summarized/truncated - e.g. returned only the last sentence), distrust
             // it and keep the faithful raw transcript.
             let lowerBound = Int(Double(trimmed.count) * 0.5)
             let upperBound = Int(Double(trimmed.count) * 1.5) + 40

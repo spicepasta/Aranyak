@@ -22,6 +22,7 @@ import os
 import MLXLLM
 import MLXLMCommon
 import Hub
+import Tokenizers
 
 final class MLXInferenceEngine: InferenceEngine {
     let displayName = "MLX"
@@ -72,10 +73,52 @@ final class MLXInferenceEngine: InferenceEngine {
         return Self.stripSpecialTokens(result.output)
     }
 
+    /// Streams cumulative snapshots by decoding the token list on a cadence.
+    /// Decoding every `streamStride` tokens keeps per-token cost negligible
+    /// while text still appears word-by-word to the user.
+    private static let streamStride = 6
+
+    func generateStream(prompt: String) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let container = try await self.loadedContainer()
+                    let full = self.instructions.isEmpty ? prompt : "\(self.instructions)\n\n\(prompt)"
+
+                    var parameters = GenerateParameters(temperature: 0.6, topP: 0.95)
+                    parameters.repetitionPenalty = 1.15
+                    parameters.repetitionContextSize = 32
+                    parameters.maxTokens = 512
+
+                    let result = try await container.perform { context in
+                        let input = try await context.processor.prepare(input: UserInput(prompt: full))
+                        return try MLXLMCommon.generate(
+                            input: input,
+                            parameters: parameters,
+                            context: context
+                        ) { (tokens: [Int]) in
+                            if Task.isCancelled { return .stop }
+                            if tokens.count % Self.streamStride == 0 {
+                                let text = Self.stripSpecialTokens(context.tokenizer.decode(tokens: tokens))
+                                if !text.isEmpty { continuation.yield(text) }
+                            }
+                            return .more
+                        }
+                    }
+                    continuation.yield(Self.stripSpecialTokens(result.output))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
     private func loadedContainer() async throws -> ModelContainer {
         if let container { return container }
         let hub = HubApi(downloadBase: downloadBase, hfToken: token)
-        // Use the registry's config when the repo is known — it carries the
+        // Use the registry's config when the repo is known - it carries the
         // model's `extraEOSTokens` (e.g. Gemma's "<end_of_turn>"), without which
         // generation never stops and floods turn-end tokens. Falls back to a
         // bare config for unregistered repos.
@@ -90,7 +133,12 @@ final class MLXInferenceEngine: InferenceEngine {
     private static func stripSpecialTokens(_ text: String) -> String {
         var result = text
 
-        // A reasoning model emits <think>…</think> then the answer — keep only
+        // An OPEN think block with no close yet (mid-stream, or a truncated
+        // final answer): the model is still reasoning - show nothing of it.
+        if let open = result.range(of: "<think>"), result.range(of: "</think>") == nil {
+            result = String(result[..<open.lowerBound])
+        }
+        // A reasoning model emits <think>…</think> then the answer - keep only
         // what follows the final </think>.
         if let close = result.range(of: "</think>", options: .backwards) {
             result = String(result[close.upperBound...])

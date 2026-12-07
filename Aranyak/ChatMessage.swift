@@ -17,7 +17,7 @@ final class ChatMessage {
     var date: Date
     /// Notes this (assistant) message cited, in citation-number order.
     var citedNoteIDs: [UUID]
-    /// Which engine produced this (assistant) reply — "Apple Foundation Models",
+    /// Which engine produced this (assistant) reply - "Apple Foundation Models",
     /// a model name, or "Notes only". Optional so existing rows migrate cleanly.
     var engineLabel: String?
     var conversation: Conversation?

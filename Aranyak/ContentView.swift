@@ -19,6 +19,8 @@ private struct NewNoteRequest: Identifiable {
 struct ContentView: View {
     @Environment(NoteStore.self) private var noteStore
     @Environment(ChatStore.self) private var store
+    @Environment(HabitStore.self) private var habitStore
+    @Environment(CalendarManager.self) private var calendarManager
 
     @State private var mode: ComposerMode = .tell
     @State private var searchText = ""
@@ -28,6 +30,7 @@ struct ContentView: View {
     @State private var sortOrder: NoteSortOrder = .newest
     @State private var showSortDialog = false
     @State private var newNote: NewNoteRequest?
+    @State private var showAddHabit = false
 
     private let sidebarWidth: CGFloat = 300
 
@@ -61,6 +64,9 @@ struct ContentView: View {
         .task {
             await noteStore.seedStarterNotesIfNeeded()
             await noteStore.reconcileIndex()
+            // Warm the upcoming-events window (no-op unless already authorized)
+            // so ASK has calendar context without visiting GROW first.
+            await calendarManager.refresh()
         }
     }
 
@@ -74,7 +80,11 @@ struct ContentView: View {
                     if mode == .ask { openSidebar() } else { showSettings = true }
                 },
                 onTrailing: {
-                    if mode == .ask { store.newChat() } else { showSortDialog = true }
+                    switch mode {
+                    case .tell: showSortDialog = true
+                    case .grow: showAddHabit = true
+                    case .ask:  store.newChat()
+                    }
                 }
             )
             .padding(.horizontal, 20)
@@ -82,10 +92,14 @@ struct ContentView: View {
             .padding(.bottom, 16)
 
             ZStack {
-                if mode == .tell {
+                switch mode {
+                case .tell:
                     TellView(searchText: $searchText, sortOrder: sortOrder)
                         .transition(.move(edge: .leading).combined(with: .opacity))
-                } else {
+                case .grow:
+                    GrowView(showAddHabit: $showAddHabit)
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                case .ask:
                     AskView(store: store, onSuggestion: { suggestion in
                         store.send(suggestion)
                     })
@@ -95,21 +109,24 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
-            if mode == .tell {
+            switch mode {
+            case .tell:
                 TellComposerBar(
                     mode: $mode,
                     onWrite: { newNote = NewNoteRequest(dictate: false) },
                     onSpeak: { newNote = NewNoteRequest(dictate: true) }
                 )
-            } else {
+            case .grow:
+                GrowBar(mode: $mode)
+            case .ask:
                 ComposerBar(text: $composerText, mode: $mode, onSend: handleSend)
             }
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Theme.forestFloor)
         .overlay {
             if noteStore.isReindexing || noteStore.isBuildingMemory {
                 ZStack {
-                    Color(.systemBackground).opacity(0.85).ignoresSafeArea()
+                    Theme.forestFloor.opacity(0.9).ignoresSafeArea()
                     VStack(spacing: 16) {
                         ProgressView()
                             .progressViewStyle(.circular)
@@ -166,7 +183,7 @@ struct ContentView: View {
 
 #Preview {
     let container = try! ModelContainer(
-        for: Note.self, Conversation.self, ChatMessage.self,
+        for: Note.self, Conversation.self, ChatMessage.self, Habit.self, HabitLog.self, LifeTask.self, HealthReport.self,
         configurations: ModelConfiguration(isStoredInMemoryOnly: true)
     )
     let context = container.mainContext
@@ -182,6 +199,10 @@ struct ContentView: View {
     let searchIndex = try! SearchIndex.inMemory()
     return ContentView()
         .environment(NoteStore(context: context, runtime: runtime, searchIndex: searchIndex))
+        .environment(HabitStore(context: context))
+        .environment(TaskStore(context: context))
+        .environment(HealthStore(context: context, runtime: runtime, searchIndex: searchIndex))
+        .environment(CalendarManager())
         .environment(ChatStore(
             context: context,
             retriever: Retriever(context: context, runtime: runtime, searchIndex: searchIndex),

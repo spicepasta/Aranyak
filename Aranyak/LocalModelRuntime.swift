@@ -2,7 +2,7 @@
 //  LocalModelRuntime.swift
 //  Aranyak
 //
-//  The single seam for on-device model *compute* — distinct from
+//  The single seam for on-device model *compute* - distinct from
 //  ModelCatalogManager, which owns what's downloaded on *disk*. This actor runs
 //  embedding and generation off the main actor and tracks which phase the
 //  device is in, so heavy models can later be loaded one at a time without
@@ -10,14 +10,14 @@
 //
 //  Concurrency rule (the reason this is an actor): SwiftData models are not
 //  Sendable and are bound to the main context. So this actor never sees a
-//  `Note` or a `ModelContext` — only values cross the boundary (`String` in,
+//  `Note` or a `ModelContext` - only values cross the boundary (`String` in,
 //  `[Float]` / `String` out). That decoupling is what makes a future model
 //  swap safe: unloading a model touches actor state, never a write session.
 //
-//  Phase 0: the tenants are NLEmbedder (cheap) and Apple Foundation Models
+//  Current tenants: NLEmbedder (cheap) and Apple Foundation Models
 //  (via the injected generate closure, which hops to the main actor where FM
-//  runs). Phase 2 adds EmbeddingGemma / Gemma / WhisperKit as real loadable
-//  tenants with lease-counted mutual exclusion.
+//  runs). Planned: EmbeddingGemma / Gemma / WhisperKit as real loadable
+//  tenants, with lease-counted mutual exclusion.
 //
 
 import Foundation
@@ -28,17 +28,19 @@ actor LocalModelRuntime {
     /// main-actor isolation: the closure does the main-actor hop. The resolver
     /// itself lives in ModelCatalogManager.
     typealias Generate = @Sendable (_ prompt: String) async throws -> String
+    typealias GenerateStream = @Sendable (_ prompt: String) async -> AsyncThrowingStream<String, Error>
     typealias AvailabilityCheck = @Sendable () async -> Bool
     typealias LabelProvider = @Sendable () async -> String
 
     private let makeEmbedder: @Sendable () -> TextEmbedder
     private let generateImpl: Generate
+    private let generateStreamImpl: GenerateStream?
     private let availabilityCheck: AvailabilityCheck
     private let engineLabelProvider: LabelProvider
 
     /// Built lazily on first embed and kept resident. Cheap for NLEmbedding;
     /// when this becomes EmbeddingGemma, loading moves behind a `swapping`
-    /// transition (Phase 2).
+    /// transition.
     private var embedder: TextEmbedder?
 
     private(set) var phase: ModelPhase = .idle
@@ -47,11 +49,13 @@ actor LocalModelRuntime {
     init(
         makeEmbedder: @escaping @Sendable () -> TextEmbedder,
         generate: @escaping Generate,
+        generateStream: GenerateStream? = nil,
         isGenerationAvailable: @escaping AvailabilityCheck,
         engineLabel: @escaping LabelProvider
     ) {
         self.makeEmbedder = makeEmbedder
         self.generateImpl = generate
+        self.generateStreamImpl = generateStream
         self.availabilityCheck = isGenerationAvailable
         self.engineLabelProvider = engineLabel
     }
@@ -78,7 +82,7 @@ actor LocalModelRuntime {
         await loadedEmbedder().embed(text, kind: kind)
     }
 
-    /// Batch embedding — one embedder load, reused across the batch. Returned
+    /// Batch embedding - one embedder load, reused across the batch. Returned
     /// in input order; an element is nil where that text couldn't be embedded.
     func embed(_ texts: [String], kind: EmbeddingKind = .document) async -> [[Float]?] {
         let embedder = await loadedEmbedder()
@@ -98,6 +102,14 @@ actor LocalModelRuntime {
         return created
     }
 
+    /// Drops the resident embedder so the next embed re-resolves via
+    /// `makeEmbedder` - used when Settings changes which embedder applies
+    /// (e.g. the cloud tier toggling). Follow with a reconcileIndex: the
+    /// modelID change drives the re-index.
+    func resetEmbedder() {
+        embedder = nil
+    }
+
     // MARK: - Generation
 
     func generationIsAvailable() async -> Bool {
@@ -114,5 +126,44 @@ actor LocalModelRuntime {
         enter(.chatting)
         defer { enter(.idle) }
         return try await generateImpl(prompt)
+    }
+
+    /// Streams an answer as cumulative snapshots, holding the `chatting`
+    /// phase until the stream finishes (or fails/cancels). When the engine
+    /// has no streaming impl, the full generate() lands as one snapshot.
+    func generateStream(prompt: String) async -> AsyncThrowingStream<String, Error> {
+        enter(.chatting)
+        let upstream: AsyncThrowingStream<String, Error>
+        if let generateStreamImpl {
+            upstream = await generateStreamImpl(prompt)
+        } else {
+            let generate = generateImpl
+            upstream = AsyncThrowingStream { continuation in
+                let task = Task {
+                    do {
+                        continuation.yield(try await generate(prompt))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+        }
+
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await snapshot in upstream {
+                        continuation.yield(snapshot)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+                await self.enter(.idle)
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 }

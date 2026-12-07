@@ -2,10 +2,10 @@
 //  ContextualEmbedder.swift
 //  Aranyak
 //
-//  The Step-1 embedding upgrade: Apple's on-device NLContextualEmbedding
+//  Embeddings from Apple's on-device NLContextualEmbedding
 //  (transformer-based), mean-pooled to one vector per chunk and L2-normalized.
 //  It produces a far less compressed similarity range than sentence NLEmbedding,
-//  which is the main lever for retrieval recall — and it needs no download from
+//  which is the main lever for retrieval recall - and it needs no download from
 //  us (the asset is Apple-provided, fetched once via requestAssets).
 //
 //  Resilient by design: if the contextual asset can't be loaded (older asset

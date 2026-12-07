@@ -5,7 +5,7 @@
 //  Keeps the SearchIndex in sync with notes: chunk + embed on write, drop on
 //  delete. Embedding runs on the LocalModelRuntime actor (off the main actor);
 //  the passages are written to SearchIndex (GRDB, off the SwiftData context).
-//  Only values cross actor boundaries — never a `Note` or a `ModelContext`.
+//  Only values cross actor boundaries - never a `Note` or a `ModelContext`.
 //
 
 import Foundation
@@ -50,7 +50,7 @@ final class Indexer {
         try? await searchIndex.deleteChunks(noteID: id)
     }
 
-    /// Indexes notes that aren't in the index yet — backfills first launch after
+    /// Indexes notes that aren't in the index yet - backfills first launch after
     /// the migration off SwiftData, and any note created before indexing existed.
     func indexPending(notes: [Note]) async {
         let indexed = (try? await searchIndex.indexedNoteIDs()) ?? []
@@ -59,7 +59,7 @@ final class Indexer {
         }
     }
 
-    /// Drops the whole index and rebuilds it from scratch — used when the
+    /// Drops the whole index and rebuilds it from scratch - used when the
     /// embedding model changes (old vectors aren't comparable to new ones).
     func reindexAll(notes: [Note]) async {
         try? await searchIndex.removeAllChunks()

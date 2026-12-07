@@ -5,7 +5,7 @@
 //  The "basic agentic" tag manager: a periodic, throttled pass that keeps the
 //  controlled vocabulary tidy as it grows from usage. It (1) merges
 //  near-duplicate tags (high embedding similarity) into the most-used canonical
-//  one, and (2) prunes one-off tags that are also stale. It's a PURE planner —
+//  one, and (2) prunes one-off tags that are also stale. It's a PURE planner  - 
 //  it reads the current tags and returns a plan; NoteStore applies the plan to
 //  the tag table and repoints Note.tags. Pure = testable and side-effect-free.
 //

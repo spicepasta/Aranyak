@@ -14,6 +14,10 @@ struct AranyakApp: App {
     private let container: ModelContainer
     @State private var noteStore: NoteStore
     @State private var chatStore: ChatStore
+    @State private var habitStore: HabitStore
+    @State private var taskStore: TaskStore
+    @State private var healthStore: HealthStore
+    @State private var calendarManager: CalendarManager
     @State private var modelCatalog: ModelCatalogManager
 
     private static let logger = Logger(subsystem: "com.AMS.Aranyak", category: "AranyakApp")
@@ -29,10 +33,19 @@ struct AranyakApp: App {
         // delegated back to the catalog manager (which hops to the main
         // actor where Foundation Models is isolated).
         let runtime = LocalModelRuntime(
-            makeEmbedder: { MLXEmbedder(downloadBase: ModelStorage.hubDownloadBase(), token: nil) },
+            makeEmbedder: {
+                // Resolved lazily at first embed (and after resetEmbedder), so
+                // Settings changes take effect without a relaunch. The modelID
+                // difference drives the full re-index on switch.
+                if OpenAICloudConfig.isConfigured {
+                    return OpenAIEmbedder()
+                }
+                return MLXEmbedder(downloadBase: ModelStorage.hubDownloadBase(), token: nil)
+            },
             generate: { prompt in try await manager.generate(prompt: prompt) },
+            generateStream: { prompt in await manager.generateStream(prompt: prompt) },
             isGenerationAvailable: { await manager.isGenerationAvailable },
-                engineLabel: { await manager.activeEngineLabel() }
+            engineLabel: { await manager.activeEngineLabel() }
         )
 
         // The retrieval store: passages + vectors + FTS5, off the SwiftData
@@ -44,12 +57,25 @@ struct AranyakApp: App {
             fatalError("Failed to create the Aranyak search index: \(error)")
         }
 
+        let habits = HabitStore(context: context)
+        let tasks = TaskStore(context: context)
+        let health = HealthStore(context: context, runtime: runtime, searchIndex: searchIndex)
+        let calendar = CalendarManager()
+
         _modelCatalog = State(initialValue: manager)
+        _habitStore = State(initialValue: habits)
+        _taskStore = State(initialValue: tasks)
+        _healthStore = State(initialValue: health)
+        _calendarManager = State(initialValue: calendar)
         _noteStore = State(initialValue: NoteStore(context: context, runtime: runtime, searchIndex: searchIndex))
         _chatStore = State(initialValue: ChatStore(
             context: context,
             retriever: Retriever(context: context, runtime: runtime, searchIndex: searchIndex),
-            runtime: runtime
+            runtime: runtime,
+            habitStore: habits,
+            calendarManager: calendar,
+            taskStore: tasks,
+            healthStore: health
         ))
     }
 
@@ -57,19 +83,19 @@ struct AranyakApp: App {
     /// Conversation.summary) migrate automatically via SwiftData's implicit
     /// lightweight migration, which preserves existing notes. On a schema error,
     /// only the *derived* search index is deleted (it rebuilds from notes via
-    /// reconcileIndex). The notes store (default.store*) is NEVER deleted — those
+    /// reconcileIndex). The notes store (default.store*) is NEVER deleted - those
     /// are the user's memories and cannot be recreated from the index. If the
     /// store still fails after clearing the derived index, crash loudly; silent
     /// data loss is worse than a visible crash.
     ///
     /// Note: do NOT pass an explicit `migrationPlan` whose VersionedSchemas point
-    /// at the live model types — every version would share the same checksum and
+    /// at the live model types - every version would share the same checksum and
     /// SwiftData throws an uncatchable "Duplicate version checksums detected"
     /// NSException at init. Explicit plans are only needed for non-additive
     /// transforms, and each version must carry its own frozen model snapshot.
     private static func makeContainer() -> ModelContainer {
         func build() throws -> ModelContainer {
-            let schema = Schema([Note.self, Conversation.self, ChatMessage.self])
+            let schema = Schema([Note.self, Conversation.self, ChatMessage.self, Habit.self, HabitLog.self, LifeTask.self, HealthReport.self])
             let config = ModelConfiguration(schema: schema)
             return try ModelContainer(for: schema, configurations: config)
         }
@@ -87,7 +113,7 @@ struct AranyakApp: App {
     }
 
     /// Deletes ONLY the rebuildable search index. The SwiftData notes store
-    /// (default.store*) is never touched — it is the protected source of truth.
+    /// (default.store*) is never touched - it is the protected source of truth.
     /// The index is reconstructed from notes on next launch via reconcileIndex.
     private static func resetDerivedIndex() {
         guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
@@ -102,6 +128,10 @@ struct AranyakApp: App {
             ContentView()
                 .environment(noteStore)
                 .environment(chatStore)
+                .environment(habitStore)
+                .environment(taskStore)
+                .environment(healthStore)
+                .environment(calendarManager)
                 .environment(modelCatalog)
         }
         .modelContainer(container)

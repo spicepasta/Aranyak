@@ -58,10 +58,13 @@ private struct EmptyChatState: View {
 
                 Text("Aranyak")
                     .font(.system(size: 34, weight: .bold))
+                    .fontDesign(.serif)
 
-                Text("Ask anything about your journal")
+                Text("At your service — your journal, your plans, your week.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
             }
 
             Spacer()
@@ -69,6 +72,7 @@ private struct EmptyChatState: View {
             VStack(spacing: 10) {
                 ForEach(ChatSuggestion.all, id: \.self) { suggestion in
                     Button {
+                        Haptics.send()
                         onSuggestion(suggestion)
                     } label: {
                         Text(suggestion)
@@ -79,14 +83,15 @@ private struct EmptyChatState: View {
                             .padding(.vertical, 14)
                             .background(
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color(.secondarySystemGroupedBackground))
+                                    .fill(Theme.surface)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(Color(.systemGray5), lineWidth: 1)
+                                    .stroke(Theme.hairline, lineWidth: 1)
                             )
+                            .letterpress()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressable)
                 }
             }
             .padding(.horizontal, 20)
@@ -114,7 +119,14 @@ private struct ChatTranscript: View {
                             .transition(.opacity)
                     }
 
-                    if store.isTyping {
+                    if let streaming = store.streamingText {
+                        HStack {
+                            StreamingBubble(text: streaming)
+                            Spacer(minLength: 48)
+                        }
+                        .id(typingAnchor)
+                        .transition(.opacity)
+                    } else if store.isTyping {
                         HStack {
                             TypingIndicator()
                             Spacer(minLength: 0)
@@ -134,12 +146,15 @@ private struct ChatTranscript: View {
             .onChange(of: store.isTyping) {
                 scrollToBottom(proxy)
             }
+            .onChange(of: store.streamingText) {
+                scrollToBottom(proxy)
+            }
         }
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy) {
         withAnimation(.easeOut(duration: 0.25)) {
-            if store.isTyping {
+            if store.isTyping || store.streamingText != nil {
                 proxy.scrollTo(typingAnchor, anchor: .bottom)
             } else if let last = store.messages.last {
                 proxy.scrollTo(last.id, anchor: .bottom)
@@ -192,6 +207,7 @@ private struct MessageRow: View {
                 ForEach(Array(message.citedNoteIDs.enumerated()), id: \.element) { index, id in
                     if let note = resolveNote(id) {
                         Button {
+                            Haptics.tick()
                             onOpenNote(note)
                         } label: {
                             HStack(spacing: 4) {
@@ -203,10 +219,11 @@ private struct MessageRow: View {
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                            .background(Capsule().fill(Theme.fern))
+                            .overlay(Capsule().stroke(Color.accentColor.opacity(0.25), lineWidth: 1))
                             .foregroundStyle(Color.accentColor)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.pressable)
                     }
                 }
             }
@@ -218,11 +235,37 @@ private struct MessageRow: View {
     private var bubbleBackground: some View {
         if message.isUser {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.blue)
+                .fill(Theme.canopy)
         } else {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Theme.surface)
         }
+    }
+}
+
+// MARK: - Streaming bubble
+
+/// The assistant reply while it's still arriving - same visual language as a
+/// finished assistant bubble, with a soft moss cursor dot marking liveness.
+private struct StreamingBubble: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(Color.primary)
+            Circle()
+                .fill(Theme.moss)
+                .frame(width: 7, height: 7)
+                .padding(.bottom, 4)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Theme.surface)
+        )
     }
 }
 
@@ -250,7 +293,7 @@ struct TypingIndicator: View {
         .padding(.vertical, 14)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
+                .fill(Theme.surface)
         )
         .onAppear { animating = true }
     }

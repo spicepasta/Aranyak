@@ -118,7 +118,7 @@ final class NoteStore {
     /// Reconciles the index with the active embedding model on launch. If the
     /// model is unchanged, only unindexed notes are backfilled. If it changed
     /// (an app update that swapped embedders, or first run), the whole corpus is
-    /// re-embedded — old vectors aren't comparable to the new model's. This is
+    /// re-embedded - old vectors aren't comparable to the new model's. This is
     /// the "update indexing on install" mechanism.
     func reconcileIndex() async {
         guard let notes = try? context.fetch(FetchDescriptor<Note>()) else { return }
@@ -142,12 +142,12 @@ final class NoteStore {
 
         isBuildingMemory = true
         let didRederive = await reconcileThreads(notes: notes)
-        await summarizeDirtyThreads(notesByID: notesByID)
-        await rebuildUserProfileIfNeeded(notesByID: notesByID, force: didRederive)
+        await synthesizeFactsForDirtyThreads(notesByID: notesByID)
+        await rebuildGlobalFactsIfNeeded(notesByID: notesByID, force: didRederive)
         isBuildingMemory = false
     }
 
-    /// Runs extraction on notes that have never been enriched — seeded starter
+    /// Runs extraction on notes that have never been enriched - seeded starter
     /// notes and any notes that predate the extraction pipeline. Idempotent via
     /// the enrichment marker; sequential to bound concurrent model use.
     private func enrichPending(notes: [Note]) async {
@@ -194,7 +194,8 @@ final class NoteStore {
         if storedVersion != SearchIndex.currentMemorySchemeVersion {
             logger.info("memory scheme changed; re-threading \(notes.count) notes")
             try? await searchIndex.removeAllThreads()
-            try? await searchIndex.clearUserProfile()
+            try? await searchIndex.clearUserProfile()   // legacy v1 paragraph purge
+            try? await searchIndex.clearLiveFacts()     // tombstones survive — forgets are sacred
             for note in notes { await threadNote(note) }
             try? await searchIndex.setMemorySchemeVersion(SearchIndex.currentMemorySchemeVersion)
             return true
@@ -209,60 +210,55 @@ final class NoteStore {
         }
     }
 
-    /// FM pass over dirty threads: writes a summary, stage, and cleaned title for
-    /// each. Capped per launch so a large corpus doesn't block the loading screen.
-    private func summarizeDirtyThreads(notesByID: [UUID: Note], cap: Int? = nil) async {
+    /// Memory v2: each dirty thread regenerates ITS facts (blast-radius
+    /// isolation), then flips clean. Capped per launch so a large corpus
+    /// doesn't block the loading screen. No thread digests anymore - threads
+    /// are invisible clustering + fact provenance.
+    private func synthesizeFactsForDirtyThreads(notesByID: [UUID: Note], cap: Int? = nil) async {
         guard synthesizer.isAvailable else { return }
         let limit = cap ?? Self.threadSummaryPerLaunchCap
         let dirty = (try? await searchIndex.dirtyThreads(minMembers: Self.threadSummaryMinMembers, limit: limit)) ?? []
         guard !dirty.isEmpty else { return }
-        logger.info("summarizing \(dirty.count) dirty threads")
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateStyle = .medium
-        dateFormatter.timeStyle = .none
+        logger.info("synthesizing facts for \(dirty.count) dirty threads")
 
         for thread in dirty {
-            let noteIDs = (try? await searchIndex.notesForThread(
-                threadID: thread.id,
-                limit: MemorySynthesizer.maxNotesPerThread
-            )) ?? []
-
-            let noteTuples = noteIDs
-                .compactMap { notesByID[$0] }
-                .sorted { $0.createdAt > $1.createdAt }
-                .map { (title: $0.title, date: $0.createdAt, body: $0.body) }
-
-            guard let digest = await synthesizer.summarize(
-                threadTitle: thread.title,
-                notes: noteTuples
-            ) else { continue }
-
-            try? await searchIndex.setThreadDigest(
-                threadID: thread.id,
-                title: digest.title,
-                summary: digest.summary,
-                stage: digest.stage
-            )
+            await synthesizeFacts(for: thread, notesByID: notesByID)
         }
     }
 
-    /// Rebuilds the distilled user profile from thread summaries + top entities.
-    /// Throttled by `profileMinIntervalSeconds` unless `force` is true.
-    private func rebuildUserProfileIfNeeded(notesByID: [UUID: Note], force: Bool) async {
+    /// One thread → facts → upsert gate → mark clean. A failed/empty
+    /// generation leaves the thread dirty for a later retry.
+    private func synthesizeFacts(for thread: SearchIndex.ThreadRecord, notesByID: [UUID: Note]) async {
+        let noteIDs = (try? await searchIndex.notesForThread(
+            threadID: thread.id,
+            limit: MemorySynthesizer.maxNotesPerThread
+        )) ?? []
+
+        let noteTuples = noteIDs
+            .compactMap { notesByID[$0] }
+            .sorted { $0.createdAt > $1.createdAt }
+            .map { (title: $0.title, date: $0.createdAt, body: $0.body) }
+
+        let facts = await synthesizer.threadFacts(threadTitle: thread.title, notes: noteTuples)
+        guard !facts.isEmpty else { return }
+
+        let embeddings = await runtime.embed(facts.map(\.text), kind: .document)
+        let candidates = facts.map {
+            SearchIndex.FactCandidate(text: $0.text, kind: $0.kind, source: "thread", sourceID: thread.id)
+        }
+        try? await searchIndex.upsertFacts(candidates, embeddings: embeddings)
+        try? await searchIndex.markThreadClean(threadID: thread.id)
+    }
+
+    /// Corpus-wide identity facts from top entities + recent titles (replaces
+    /// the profile paragraph). Throttled unless `force`.
+    private func rebuildGlobalFactsIfNeeded(notesByID: [UUID: Note], force: Bool) async {
         guard synthesizer.isAvailable else { return }
         if !force {
-            if let builtAt = try? await searchIndex.userProfileBuiltAt() {
+            if let builtAt = try? await searchIndex.globalFactsBuiltAt() {
                 if Date().timeIntervalSince(builtAt) < Self.profileMinIntervalSeconds { return }
             }
         }
-
-        let threads = (try? await searchIndex.threadsWithSummaries(limit: Self.profileMaxThreads)) ?? []
-        let threadTuples = threads.compactMap { t -> (title: String, summary: String, stage: String)? in
-            guard let summary = t.summary, !summary.isEmpty else { return nil }
-            return (title: t.title, summary: summary, stage: t.stage ?? "")
-        }
-        guard !threadTuples.isEmpty else { return }
 
         let people = ((try? await searchIndex.topEntities(types: ["person"], limit: Self.profileMaxEntities)) ?? []).map(\.name)
         let places = ((try? await searchIndex.topEntities(types: ["place"], limit: Self.profileMaxEntities)) ?? []).map(\.name)
@@ -270,30 +266,49 @@ final class NoteStore {
             .sorted { $0.createdAt > $1.createdAt }
             .prefix(10)
             .map { $0.displayTitle }
+        guard !(people.isEmpty && places.isEmpty && recentTitles.isEmpty) else { return }
 
-        guard let profile = await synthesizer.buildProfile(
-            threads: threadTuples,
+        let facts = await synthesizer.globalFacts(
             people: people,
             places: places,
             recentNoteTitles: Array(recentTitles)
-        ) else { return }
+        )
+        guard !facts.isEmpty else { return }
 
-        try? await searchIndex.setUserProfile(profile)
-        logger.info("user profile rebuilt (\(profile.count) chars)")
+        let embeddings = await runtime.embed(facts.map(\.text), kind: .document)
+        let candidates = facts.map {
+            SearchIndex.FactCandidate(text: $0.text, kind: $0.kind, source: "global", sourceID: nil)
+        }
+        try? await searchIndex.upsertFacts(candidates, embeddings: embeddings)
+        try? await searchIndex.setGlobalFactsBuiltAt()
+        logger.info("global facts rebuilt (\(facts.count) candidates)")
     }
 
     // MARK: - Public memory accessors
 
-    func userProfile() async -> String? {
-        (try? await searchIndex.storedUserProfile()) ?? nil
+    /// The live facts, for Settings' "What Aranyak knows about you".
+    func memoryFacts(limit: Int = 100) async -> [SearchIndex.FactRecord] {
+        (try? await searchIndex.liveFacts(limit: limit)) ?? []
     }
 
-    func activeThreadDigests(limit: Int = 12) async -> [(title: String, summary: String, stage: String)] {
-        let threads = (try? await searchIndex.threadsWithSummaries(limit: limit)) ?? []
-        return threads.compactMap { t in
-            guard let summary = t.summary, !summary.isEmpty else { return nil }
-            return (title: t.title, summary: summary, stage: t.stage ?? "")
-        }
+    /// "Forget this" - tombstones the fact; it can never resurrect.
+    func forgetFact(_ id: UUID) async {
+        try? await searchIndex.suppressFact(id: id)
+    }
+
+    /// Destructive full reset (tombstones included), then a fresh rebuild.
+    func resetMemory() async {
+        try? await searchIndex.wipeAllFacts()
+        await rebuildMemoryNow()
+    }
+
+    /// Applies an embedder-affecting Settings change (the cloud tier toggling
+    /// on/off): drops the resident embedder so the next embed re-resolves,
+    /// then reconciles - the embeddingModelID mismatch drives the full
+    /// re-index behind the existing loading overlay.
+    func applyEmbeddingSettingsChange() async {
+        await runtime.resetEmbedder()
+        await reconcileIndex()
     }
 
     /// Manual entry point for the Settings "Rebuild memory" button.
@@ -302,10 +317,11 @@ final class NoteStore {
         guard let notes = try? context.fetch(FetchDescriptor<Note>()) else { return }
         let notesByID = Dictionary(uniqueKeysWithValues: notes.map { ($0.id, $0) })
         isBuildingMemory = true
-        // Re-thread any notes that slipped through, then summarize ALL dirty threads.
+        // Re-thread any notes that slipped through, then synthesize facts for
+        // ALL dirty threads and force the global identity pass.
         await reconcileThreads(notes: notes)
-        await summarizeDirtyThreads(notesByID: notesByID, cap: nil)
-        await rebuildUserProfileIfNeeded(notesByID: notesByID, force: true)
+        await synthesizeFactsForDirtyThreads(notesByID: notesByID, cap: Int.max)
+        await rebuildGlobalFactsIfNeeded(notesByID: notesByID, force: true)
         isBuildingMemory = false
     }
 
@@ -328,12 +344,12 @@ final class NoteStore {
 
         guard let analysis = await extractor.analyze(title: title, body: body, chunks: chunkTexts) else { return }
 
-        // Only set tags when the note has none — never clobber the user's manual
+        // Only set tags when the note has none - never clobber the user's manual
         // tags (or earlier ones) on a content edit. Resolve proposed tags through
         // the controlled vocabulary so synonyms collapse.
         let resolvedTags = note.tags.isEmpty ? await resolveTags(analysis.tags) : nil
 
-        // SwiftData writes — only if the note wasn't deleted meanwhile.
+        // SwiftData writes - only if the note wasn't deleted meanwhile.
         if note.modelContext != nil {
             note.mood = analysis.mood
             if let resolvedTags { note.tags = resolvedTags }
@@ -354,40 +370,20 @@ final class NoteStore {
         // Thread the note after tags are resolved (so titleHint can use a tag).
         if let note = try? context.fetch(FetchDescriptor<Note>()).first(where: { $0.id == id }) {
             await threadNote(note)
-            // Fire-and-forget: summarize the note's dirty threads so a write → ask
-            // loop sees updated summaries without needing a relaunch.
+            // Fire-and-forget: refresh facts for the note's dirty threads so a
+            // write → ask loop sees updated memory without a relaunch.
             Task { [weak self] in
                 guard let self else { return }
                 let threadIDs = (try? await searchIndex.threadIDs(forNote: id)) ?? []
                 guard !threadIDs.isEmpty else { return }
                 let allNotes = (try? context.fetch(FetchDescriptor<Note>())) ?? []
                 let notesByID = Dictionary(uniqueKeysWithValues: allNotes.map { ($0.id, $0) })
-                // Only summarize threads the note was placed into that are dirty
-                // and meet the minimum member count.
                 let dirty = (try? await searchIndex.dirtyThreads(
                     minMembers: Self.threadSummaryMinMembers,
                     limit: threadIDs.count
                 )) ?? []
-                let relevant = dirty.filter { threadIDs.contains($0.id) }
-                for thread in relevant {
-                    let noteIDsForThread = (try? await searchIndex.notesForThread(
-                        threadID: thread.id,
-                        limit: MemorySynthesizer.maxNotesPerThread
-                    )) ?? []
-                    let noteTuples = noteIDsForThread
-                        .compactMap { notesByID[$0] }
-                        .sorted { $0.createdAt > $1.createdAt }
-                        .map { (title: $0.title, date: $0.createdAt, body: $0.body) }
-                    guard let digest = await synthesizer.summarize(
-                        threadTitle: thread.title,
-                        notes: noteTuples
-                    ) else { continue }
-                    try? await searchIndex.setThreadDigest(
-                        threadID: thread.id,
-                        title: digest.title,
-                        summary: digest.summary,
-                        stage: digest.stage
-                    )
+                for thread in dirty.filter({ threadIDs.contains($0.id) }) {
+                    await self.synthesizeFacts(for: thread, notesByID: notesByID)
                 }
             }
         }
@@ -408,7 +404,7 @@ final class NoteStore {
     private static let lastTagConsolidationKey = "aranyak.lastTagConsolidation"
     private static let tagConsolidationInterval: TimeInterval = 24 * 60 * 60
 
-    /// Throttled (≤ once/day) consolidation pass — merges near-duplicate tags
+    /// Throttled (≤ once/day) consolidation pass - merges near-duplicate tags
     /// and prunes rare/stale ones, repointing every note's tags to match.
     private func maybeConsolidateTags() async {
         let now = Date()

@@ -3,13 +3,13 @@
 //  Aranyak
 //
 //  Retrieval-trained embeddings (bge-small-en-v1.5) on-device via MLXEmbedders.
-//  These cluster meaning far better than Apple's general embeddings — the main
+//  These cluster meaning far better than Apple's general embeddings - the main
 //  lever for retrieval quality. Guarded by `#if canImport(MLXEmbedders)` so the
 //  build works without the product; the fallback is ContextualEmbedder, and the
 //  embedder reports the `modelID` it actually used so the index stamp stays
 //  honest (no spurious re-index when MLX isn't present).
 //
-//  bge is asymmetric: a query gets an instruction prefix, documents don't — so
+//  bge is asymmetric: a query gets an instruction prefix, documents don't - so
 //  `kind` matters here (it's ignored by the Apple embedders).
 //
 

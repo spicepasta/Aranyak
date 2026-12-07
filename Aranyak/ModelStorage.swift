@@ -4,7 +4,7 @@
 //
 //  On-device storage for downloaded models. Models are Hugging Face *repos*
 //  fetched by MLX's Hub downloader into a location we control (Application
-//  Support/Models, excluded from iCloud backup — large and re-downloadable).
+//  Support/Models, excluded from iCloud backup - large and re-downloadable).
 //  The Hub lays a repo out at `<base>/models/<org>/<name>`, so installed-state,
 //  size, and delete all operate on that directory.
 //
